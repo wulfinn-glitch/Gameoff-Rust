@@ -69,8 +69,12 @@ Web build (uses `index.html` with [Trunk](https://trunkrs.dev)):
 
 ```bash
 rustup target add wasm32-unknown-unknown
-trunk build --release   # output in dist/
+trunk build --release   # output in dist/ (relative paths, see Trunk.toml)
+cd dist && zip -r ../shiftling-web.zip . -x '.trunk-lock' -x '.stage/*'
 ```
+
+Upload the zip to itch.io as an HTML game ("This file will be played in the
+browser"), viewport 800×800.
 
 ---
 

@@ -1,0 +1,3 @@
+[build]
+# Relative paths so the build works from an itch.io subfolder.
+public_url = "./"
