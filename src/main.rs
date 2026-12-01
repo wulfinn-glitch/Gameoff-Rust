@@ -17,6 +17,7 @@ pub mod menu;
 pub mod fonts;
 pub mod audio;
 pub mod jelly;
+pub mod gamepad;
 
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
@@ -78,6 +79,7 @@ fn main() {
         .add_plugins(RapierDebugRenderPlugin::default().disabled())
         .add_plugins(EguiPlugin::default())
         .add_plugins(PrettyTextPlugin)
+        .add_plugins(gamepad::GamepadPlugin)
         .add_plugins(Material2dPlugin::<GridMaterial>::default())
 
         // Resources

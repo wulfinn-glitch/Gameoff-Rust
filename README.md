@@ -26,6 +26,10 @@ at them**.
 
 `ESC` returns to the menu.
 
+**Controller** (Sekiro-style): left stick / D-pad move (flick twice to shift),
+`RB`/`RT` strike, `LB`/`LT` deflect / guard, `A` or `B` shift, `R3` or `Y` lock on,
+`Start` menu.
+
 Debug keys: `F1` debug view (hitboxes, ranges, FPS), `F2` effects palette editor,
 `F` (debug only) force every enemy to fire.
 
