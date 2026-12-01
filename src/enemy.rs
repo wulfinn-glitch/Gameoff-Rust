@@ -16,6 +16,7 @@ use crate::player::Player;
 use crate::fx::FxPalette;
 use crate::slash::{spawn_shockwave, spawn_slash_cluster, SlashAssets, SlashShape};
 use crate::states::GameState;
+use crate::audio::{Sfx, SfxQueue};
 
 #[derive(Component)]
 pub struct Enemy{
@@ -200,6 +201,7 @@ pub fn enemy_shooting(
     mut enemy_q: Query<(&Transform, &Enemy, &mut Shooter, &Visual)>,
     mut visual_q: Query<(&MeshMaterial2d<ColorMaterial>, &mut Squash), Without<HitFlash>>,
     player_q: Query<&Transform, With<Player>>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     let Ok(player) = player_q.single() else { return; };
     let dt = time.delta_secs();
@@ -216,6 +218,7 @@ pub fn enemy_shooting(
                 shooter.burst_left -= 1;
                 shooter.burst_gap = 0.13;
                 fire(&mut commands, &mut meshes, &mut materials, pos, player_pos);
+                sfx.play_pitched(Sfx::Shoot, 1.15);
                 if let Ok((_, mut squash)) = visual_q.get_mut(visual.0) {
                     squash.stretch(-0.25);
                 }
@@ -245,6 +248,7 @@ pub fn enemy_shooting(
                     squash.stretch(-0.35);
                 }
                 fire(&mut commands, &mut meshes, &mut materials, pos, player_pos);
+                sfx.play(Sfx::Shoot);
                 shooter.volleys += 1;
                 if shooter.volleys % 3 == 0 {
                     shooter.burst_left = 2;
@@ -261,6 +265,7 @@ pub fn enemy_shooting(
         shooter.cooldown.tick(time.delta());
         if shooter.cooldown.is_finished() {
             shooter.charging = shooter.telegraph;
+            sfx.play(Sfx::Charge);
             let next = 1.2 + 0.25 * ((time.elapsed_secs() * 7.3).sin() + 1.0);
             shooter.cooldown = Timer::from_seconds(next, TimerMode::Once);
         }
@@ -485,6 +490,7 @@ pub fn enemy_death(
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<SlashAssets>,
     palette: Res<FxPalette>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     for (entity, tf, health) in &enemy_q {
         if health.current > health.min {
@@ -492,6 +498,7 @@ pub fn enemy_death(
         }
         let pos = tf.translation.truncate();
         waves.kills += 1;
+        sfx.play(Sfx::Explode);
 
         feel.punch(0.9, 0.16);
         feel.zoom_punch(0.07);
@@ -521,6 +528,7 @@ pub fn respawn_waves(
     player_q: Query<&Transform, With<Player>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     let Some(timer) = waves.respawn.as_mut() else { return };
     if !timer.tick(time.delta()).is_finished() {
@@ -534,6 +542,7 @@ pub fn respawn_waves(
     let player_y = player_q.single().map(|t| t.translation.y).unwrap_or(0.0);
     let y = if player_y < 0.0 { 240.0 } else { -240.0 };
     let count = (1 + waves.kills / 2).min(3);
+    sfx.play(Sfx::Wave);
     for i in 0..count {
         let x = (i as f32 - (count - 1) as f32 * 0.5) * 220.0;
         spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(x, y, 0.0));

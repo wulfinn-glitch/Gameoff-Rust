@@ -6,6 +6,7 @@ use bevy_pretty_text::prelude::*;
 
 use crate::fonts::GameFonts;
 use crate::states::GameState;
+use crate::audio::{Sfx, SfxQueue};
 
 /// Each entry is one page, in `bevy_pretty_text` syntax:
 /// `[text](effect, color)` styles a span, `|0.5|` pauses the typewriter.
@@ -116,6 +117,7 @@ pub fn advance_story(
     text_q: Query<(Entity, Has<Typewriter>), With<StoryText>>,
     mut hint_q: Query<&mut Visibility, With<StoryHint>>,
     font: Res<StoryFont>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         next.set(GameState::Menu);
@@ -146,6 +148,7 @@ pub fn advance_story(
     for (e, _) in &text_q {
         commands.entity(e).despawn();
     }
+    sfx.play(Sfx::Blip);
 
     progress.page += 1;
     if progress.page >= PAGES.len() {

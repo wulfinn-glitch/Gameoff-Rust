@@ -5,6 +5,7 @@ use bevy_pretty_text::prelude::*;
 
 use crate::fonts::GameFonts;
 use crate::states::GameState;
+use crate::audio::{Sfx, SfxQueue};
 
 pub const GAME_TITLE: &str = "BLOB COMBAT";
 
@@ -108,7 +109,9 @@ pub fn menu_input(
     interactions: Query<(&Interaction, &MenuButton), Changed<Interaction>>,
     mut next: ResMut<NextState<GameState>>,
     mut exit: MessageWriter<AppExit>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
+    let before = selection.0;
     let mut confirm = false;
 
     for (interaction, button) in &interactions {
@@ -133,7 +136,11 @@ pub fn menu_input(
         confirm = true;
     }
 
+    if selection.0 != before {
+        sfx.play(Sfx::Blip);
+    }
     if confirm {
+        sfx.play(Sfx::Select);
         match BUTTONS[selection.0] {
             MenuButton::Play => next.set(GameState::Playing),
             MenuButton::Quit => {

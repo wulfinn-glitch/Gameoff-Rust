@@ -15,6 +15,7 @@ pub mod fx;
 pub mod story;
 pub mod menu;
 pub mod fonts;
+pub mod audio;
 
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
@@ -88,11 +89,12 @@ fn main() {
         .init_resource::<LockUi>()
         .init_resource::<FxPalette>()
         .init_resource::<Waves>()
+        .init_resource::<audio::SfxQueue>()
 
         .init_state::<GameState>()
 
         // Always-on: camera, background, effects, debug toggles
-        .add_systems(Startup, (setup_camera, spawn_grid, setup_slash_assets, setup_fps_counter, setup_lock_ui))
+        .add_systems(Startup, (setup_camera, audio::setup_audio, spawn_grid, setup_slash_assets, setup_fps_counter, setup_lock_ui))
         .add_systems(
             Update,
             (sync_rapier_debug.run_if(resource_changed::<DebugMode>),
@@ -104,6 +106,7 @@ fn main() {
         .add_systems(EguiPrimaryContextPass, fx_debug_menu)
         .add_systems(Update, (animate_slashes, animate_shockwaves, animate_sparks, animate_squash, animate_hit_flash, fade_ghosts))
         .add_systems(Update, (move_bullets, despawn_expired_bullets))
+        .add_systems(PostUpdate, audio::play_sfx)
 
         // Story intro
         .add_systems(OnEnter(GameState::Story), enter_story)

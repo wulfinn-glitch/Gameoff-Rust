@@ -26,6 +26,7 @@ use crate::fx::FxPalette;
 use crate::enemy::{Knockback, Visual};
 use crate::juice::Squash;
 use crate::states::GameState;
+use crate::audio::{Sfx, SfxQueue};
 
 #[derive(Component)]
 pub struct Player {
@@ -37,6 +38,8 @@ pub struct Player {
     pub turn_speed: f32,
     /// Decaying burst velocity from dodges, sidesteps and lunges.
     pub dash_vel: Vec2,
+    /// Seconds left in the current shift (full speed until it ends).
+    pub dash_time: f32,
     /// Sidesteps stay on the orbit circle; lunges/back-steps change it.
     pub dash_keeps_radius: bool,
     /// Small forward push while attacking.
@@ -91,8 +94,8 @@ pub struct Cooldowns {
     parry: f32,
 }
 
-const ATTACK_COOLDOWN: f32 = 0.18;
-const PARRY_COOLDOWN: f32 = 0.35;
+const ATTACK_COOLDOWN: f32 = 0.06;
+const PARRY_COOLDOWN: f32 = 0.25;
 
 impl Cooldowns {
     fn tick(&mut self, dt: f32) {
@@ -127,6 +130,7 @@ impl Default for Player {
             locked_on: false,
             turn_speed: 30.0,
             dash_vel: Vec2::ZERO,
+            dash_time: 0.0,
             dash_keeps_radius: false,
             lunge: Vec2::ZERO,
             invuln: 0.0,
@@ -161,11 +165,11 @@ pub fn duration(action: PlayerAction) -> f32 {
         PlayerAction::NeutralPostureRecover => 0.5,
         PlayerAction::ParryActive => 0.15,
         PlayerAction::Block => 0.0,
-        PlayerAction::ParryRecover => 0.15,
+        PlayerAction::ParryRecover => 0.12,
         PlayerAction::BlockRecover => 0.15,
-        PlayerAction::AttackWindup => 0.10,
-        PlayerAction::AttackActive => 0.10,
-        PlayerAction::AttackRecover => 0.20,
+        PlayerAction::AttackWindup => 0.06,
+        PlayerAction::AttackActive => 0.08,
+        PlayerAction::AttackRecover => 0.16,
     }
 }
 
@@ -269,8 +273,10 @@ pub fn start_action(
             continue;
         }
 
-        // Buffer an attack press made during the active frames.
-        if *action == PlayerAction::AttackActive && keys.just_pressed(KeyCode::KeyE) {
+        // Buffer an attack press made during the windup/active frames.
+        if matches!(*action, PlayerAction::AttackWindup | PlayerAction::AttackActive)
+            && keys.just_pressed(KeyCode::KeyE)
+        {
             combo.queued = true;
             continue;
         }
@@ -474,6 +480,7 @@ pub fn resolve_attack_hits(
     palette: Res<FxPalette>,
     mut feel: ResMut<CombatFeel>,
     mut seed: Local<u64>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     let Ok((action, player_transform, combo)) = player_q.single() else { return; };
     let player_pos = player_transform.translation.truncate();
@@ -508,6 +515,11 @@ pub fn resolve_attack_hits(
             };
             health.current -= damage;
             let finisher = combo.step + 1 >= combo.max;
+            if finisher {
+                sfx.play(Sfx::HitHeavy);
+            } else {
+                sfx.play_pitched(Sfx::Hit, 1.0 + combo.step as f32 * 0.12);
+            }
 
             let enemy_pos = enemy_transform.translation.truncate();
             let dir = (enemy_pos - player_pos).normalize_or_zero();
@@ -574,6 +586,7 @@ pub fn receive_bullet_hits(
     mut squash_q: Query<&mut Squash>,
     mut fx: ResMut<GridFx>,
     mut feel: ResMut<CombatFeel>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     let Ok(context) = rapier.single() else { return; };
 
@@ -587,6 +600,7 @@ pub fn receive_bullet_hits(
                 // Dodging through bullets is the point of the dodge.
                 if player.invuln > 0.0 { break; }
                 health.current -= bullet.damage;
+                sfx.play(Sfx::Hurt);
                 commands.entity(bullet_entity).despawn();
                 let pos = bullet_transform.translation.truncate();
                 let dir = bullet.direction.normalize_or_zero();
@@ -631,6 +645,7 @@ pub fn spawn_action_effects(
     mut seed: Local<u64>,
     mut player_q: Query<(Entity, &Transform, &PlayerAction, &Combo, &mut Player, &Visual), Changed<PlayerAction>>,
     mut squash_q: Query<&mut Squash>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     for (player_entity, transform, action, combo, mut player, visual) in &mut player_q {
         let mut squash = squash_q.get_mut(visual.0).ok();
@@ -649,6 +664,11 @@ pub fn spawn_action_effects(
                 // One bold crescent riding with the player, plus a thin echo
                 // just outside it for depth.
                 let finisher = combo.step + 1 >= combo.max;
+                if finisher {
+                    sfx.play(Sfx::SwingHeavy);
+                } else {
+                    sfx.play_pitched(Sfx::Swing, 1.0 + combo.step as f32 * 0.15);
+                }
                 let mut shape = SlashShape::crescent(combo.step);
                 shape.color = palette.attack_color();
                 let life = if finisher { 0.26 } else { 0.2 };
@@ -665,6 +685,7 @@ pub fn spawn_action_effects(
                 feel.kick(facing, 90.0 + combo.step as f32 * 40.0);
             }
             PlayerAction::ParryActive => {
+                sfx.play(Sfx::ParryStart);
                 // One clean shield arc in front of the player.
                 let mut shape = SlashShape::parry_arc();
                 shape.color = palette.parry_color();
@@ -692,6 +713,7 @@ pub fn resolve_parry(
     palette: Res<FxPalette>,
     mut feel: ResMut<CombatFeel>,
     mut seed: Local<u64>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     let Ok((action, mut health, mut posture, player_transform)) = player_q.single_mut() else {
         return;
@@ -752,6 +774,8 @@ pub fn resolve_parry(
             arc.color = palette.parry_color();
 
             if parrying {
+                sfx.play(Sfx::Parry);
+                sfx.play_with(Sfx::Deflect, 1.0, 0.7);
                 *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
 
                 // Confident burst at the point of contact.
@@ -845,6 +869,7 @@ pub fn resolve_parry(
                 ));
             } else {
                 // Block: stop the bullet, smaller reaction.
+                sfx.play(Sfx::Block);
                 spawn_slash(
                     &mut commands,
                     &mut meshes,
@@ -866,12 +891,13 @@ pub fn resolve_parry(
 const DODGE_SPEED: f32 = 760.0;
 const SIDESTEP_SPEED: f32 = 640.0;
 const LUNGE_SPEED: f32 = 720.0;
-const DODGE_IFRAMES: f32 = 0.24;
-const DODGE_COOLDOWN: f32 = 0.42;
-/// How quickly dash velocity bleeds off (higher = snappier stop).
-const DASH_DECAY: f32 = 9.0;
-/// How quickly walking velocity reaches its target.
-const MOVE_ACCEL: f32 = 14.0;
+/// A shift runs at full speed for this long, then stops hard.
+const DASH_TIME: f32 = 0.13;
+/// Invulnerability lasts a touch longer than the shift itself.
+const DODGE_IFRAMES: f32 = DASH_TIME + 0.07;
+const DODGE_COOLDOWN: f32 = 0.28;
+/// How quickly walking velocity reaches its target (high = tight).
+const MOVE_ACCEL: f32 = 32.0;
 
 fn input_dir(keys: &ButtonInput<KeyCode>) -> Vec2 {
     let mut d = Vec2::ZERO;
@@ -889,6 +915,7 @@ impl Player {
             return false;
         }
         self.dash_vel = dir.normalize() * speed;
+        self.dash_time = DASH_TIME;
         self.dash_keeps_radius = keep_radius;
         self.invuln = DODGE_IFRAMES;
         self.dodge_cooldown = DODGE_COOLDOWN;
@@ -896,25 +923,30 @@ impl Player {
     }
 
     fn tick_dash(&mut self, dt: f32) {
-        self.dash_vel *= (-DASH_DECAY * dt).exp();
+        self.dash_time = (self.dash_time - dt).max(0.0);
+        if self.dash_time <= 0.0 {
+            // Hard stop: no floaty tail after a shift.
+            self.dash_vel *= (-40.0 * dt).exp();
+        }
         self.lunge *= (-12.0 * dt).exp();
         self.invuln = (self.invuln - dt).max(0.0);
         self.dodge_cooldown = (self.dodge_cooldown - dt).max(0.0);
     }
 
     pub fn dashing(&self) -> bool {
-        self.dash_vel.length_squared() > 120.0 * 120.0
+        self.dash_time > 0.0
     }
 }
 
 pub fn normal_movement(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &PlayerAction)>,
+    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &mut PlayerAction)>,
     time: Res<Time>,
     mut tracker: ResMut<DoublePressTracker>,
+    mut sfx: ResMut<SfxQueue>,
 ){
     let dt = time.delta_secs();
-    let Ok((mut transform, mut velocity, mut player, mut mover, action)) = query.single_mut() else { return; };
+    let Ok((mut transform, mut velocity, mut player, mut mover, mut action)) = query.single_mut() else { return; };
 
     // Return if locked on
     if player.locked_on {return;}
@@ -925,20 +957,25 @@ pub fn normal_movement(
 
     // Double tap a direction, or Space, to dodge.
     let now = time.elapsed_secs();
+    let mut shifted = false;
     for (key, dir) in [(KeyCode::KeyW, Vec2::Y), (KeyCode::KeyS, -Vec2::Y), (KeyCode::KeyA, -Vec2::X), (KeyCode::KeyD, Vec2::X)] {
         if tracker.check(key, &keys, now) {
-            player.dash(dir, DODGE_SPEED, false);
+            shifted |= player.dash(dir, DODGE_SPEED, false);
         }
     }
     // SHIFT (or Space) shifts in the held direction: same move as a double tap.
     if keys.any_just_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight, KeyCode::Space]) {
         let fallback = -transform.local_y().xy();
         let dir = if desired.length_squared() > 0.0 { desired } else { fallback };
-        player.dash(dir, DODGE_SPEED, false);
+        shifted |= player.dash(dir, DODGE_SPEED, false);
+    }
+    if shifted {
+        on_shift(&mut action, &mut sfx);
     }
 
     // Slower while swinging so attacks feel planted.
-    let speed_mult = if matches!(action, PlayerAction::AttackWindup | PlayerAction::AttackActive) { 0.35 } else { 1.0 };
+    let attacking = matches!(*action, PlayerAction::AttackWindup | PlayerAction::AttackActive);
+    let speed_mult = if attacking { 0.5 } else { 1.0 };
     let target_vel = desired * player.speed * speed_mult;
     let k = 1.0 - (-MOVE_ACCEL * dt).exp();
     player.velocity = player.velocity.lerp(target_vel, k);
@@ -948,23 +985,39 @@ pub fn normal_movement(
         return;
     }
 
-    // Sprite/collider/hitboxes face local +Y, so rotate the transform toward the
-    // movement direction. Rapier rotation is locked; we drive it manually.
+    // Face the input direction instantly (tight aim); mid-swing it turns
+    // quickly but doesn't snap, so a swing can't be flicked sideways.
     let target = Quat::from_rotation_arc_2d(Vec2::Y, desired);
-    transform.rotation = transform.rotation.rotate_towards(target, player.turn_speed * dt);
+    if attacking {
+        transform.rotation = transform.rotation.rotate_towards(target, player.turn_speed * dt);
+    } else {
+        transform.rotation = target;
+    }
+}
+
+/// A shift cancels recovery frames so it always feels responsive.
+fn on_shift(action: &mut PlayerAction, sfx: &mut SfxQueue) {
+    sfx.play(Sfx::Shift);
+    if matches!(
+        *action,
+        PlayerAction::AttackRecover | PlayerAction::ParryRecover | PlayerAction::BlockRecover | PlayerAction::AttackWindup
+    ) {
+        *action = PlayerAction::Neutral;
+    }
 }
 
 pub fn orbital_movement(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &PlayerAction), Without<Closest>>,
+    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &mut PlayerAction), Without<Closest>>,
     closest_enemy_query: Query<&Transform, With<Closest>>,
     time: Res<Time>,
     mut tracker: ResMut<DoublePressTracker>,
+    mut sfx: ResMut<SfxQueue>,
 ){
     let dt = time.delta_secs();
     let Some(target_enemy) = closest_enemy_query.iter().next() else { return; };
 
-    let Ok((mut transform, mut velocity, mut player, mut mover, action)) = query.single_mut() else { return; };
+    let Ok((mut transform, mut velocity, mut player, mut mover, mut action)) = query.single_mut() else { return; };
 
     // Return if not locked on
     if !player.locked_on {return;}
@@ -1002,19 +1055,23 @@ pub fn orbital_movement(
 
     // Double taps: A/D sidestep around the enemy, W lunges in, S slips back.
     let now = time.elapsed_secs();
+    let mut shifted = false;
     if tracker.check(KeyCode::KeyA, &keys, now) {
-        player.dash(-tangent, SIDESTEP_SPEED, true);
+        shifted |= player.dash(-tangent, SIDESTEP_SPEED, true);
     } else if tracker.check(KeyCode::KeyD, &keys, now) {
-        player.dash(tangent, SIDESTEP_SPEED, true);
+        shifted |= player.dash(tangent, SIDESTEP_SPEED, true);
     } else if tracker.check(KeyCode::KeyW, &keys, now) {
-        player.dash(-dir_outward, LUNGE_SPEED, false);
+        shifted |= player.dash(-dir_outward, LUNGE_SPEED, false);
     } else if tracker.check(KeyCode::KeyS, &keys, now) {
-        player.dash(dir_outward, LUNGE_SPEED, false);
+        shifted |= player.dash(dir_outward, LUNGE_SPEED, false);
     }
     // SHIFT (or Space) shifts in the held direction: same move as a double tap.
     if keys.any_just_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight, KeyCode::Space]) {
         let dir = if side != 0.0 { tangent * side } else { dir_outward };
-        player.dash(dir, DODGE_SPEED, side != 0.0);
+        shifted |= player.dash(dir, DODGE_SPEED, side != 0.0);
+    }
+    if shifted {
+        on_shift(&mut action, &mut sfx);
     }
 
     // The orbit radius is only held while you're actively circling (or
@@ -1030,7 +1087,7 @@ pub fn orbital_movement(
         mover.distance = current_distance.clamp(MIN_ORBIT, MAX_ORBIT);
     }
 
-    let speed_mult = if matches!(action, PlayerAction::AttackWindup | PlayerAction::AttackActive) { 0.35 } else { 1.0 };
+    let speed_mult = if matches!(*action, PlayerAction::AttackWindup | PlayerAction::AttackActive) { 0.5 } else { 1.0 };
     let orbit_vel = tangent * side * mover.speed_orbit * speed_mult;
     // Spring back onto the orbit circle so circling doesn't drift outward.
     let radial_vel = (-dir_outward * (current_distance - mover.distance) * 6.0)
@@ -1182,6 +1239,7 @@ pub fn lock_unlock_closest_enemy(
     closest_enemy_query: Query<&Transform, With<Closest>>,
     mut player_query: Query<(&Transform, &mut Player)>,
     keys: Res<ButtonInput<KeyCode>>,
+    mut sfx: ResMut<SfxQueue>,
 ){
     let Ok((_, mut player)) = player_query.single_mut() else { return; };
 
@@ -1192,8 +1250,10 @@ pub fn lock_unlock_closest_enemy(
     if player.locked_on {
         // Always allow releasing, even if the target disappeared.
         player.locked_on = false;
+        sfx.play(Sfx::Unlock);
     } else if closest_enemy_query.iter().next().is_some() {
         player.locked_on = true;
+        sfx.play(Sfx::Lock);
     }
 }
 #[derive(Component)]
@@ -1211,6 +1271,7 @@ pub fn player_death(
     mut next: ResMut<NextState<GameState>>,
     mut virtual_time: ResMut<Time<Virtual>>,
     fonts: Res<crate::fonts::GameFonts>,
+    mut sfx: ResMut<SfxQueue>,
 ) {
     // A stale timer from a session that was quit early.
     if timer.is_some() && banner_q.is_empty() {
@@ -1231,6 +1292,7 @@ pub fn player_death(
         return;
     }
 
+    sfx.play(Sfx::Death);
     feel.punch(1.0, 0.25);
     feel.zoom_punch(0.08);
     fx.flash(tf.translation.truncate(), Vec2::Y, 2.0, 600.0, 3.2);

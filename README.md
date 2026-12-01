@@ -76,6 +76,8 @@ trunk build --release   # output in dist/
 - A custom **WGSL grid shader** (`assets/shaders/grid.wgsl`) that ripples with impacts
   and lights up around bullets and the player
 - Procedural slash/shockwave meshes rebuilt every frame (`src/slash.rs`)
+- 8-bit sound effects synthesised by a small bfxr-style generator
+  (`tools/sfxgen.py` → `assets/audio/`). Re-run it to tweak sounds.
 
 ### Code map
 
@@ -95,6 +97,7 @@ trunk build --release   # output in dist/
 | `src/fx.rs` | Central colour palette + `F2` editor |
 | `src/lockon_ui.rs` | Animated lock-on reticle |
 | `src/fonts.rs` | Embedded fonts |
+| `src/audio.rs` | Embedded 8-bit SFX and a play queue |
 
 ---
 
