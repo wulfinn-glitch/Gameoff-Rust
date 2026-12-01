@@ -35,7 +35,7 @@ use crate::grid::{spawn_grid, GridFx, GridMaterial, update_grid};
 use crate::health::{monitor_health, Health};
 use crate::helpers::{setup_fps_counter, show_fps, DoublePressTracker};
 use crate::posture::{recover_posture, Posture};
-use crate::slash::{animate_shockwaves, animate_slashes, setup_slash_assets};
+use crate::slash::{animate_shockwaves, animate_slashes, animate_sparks, setup_slash_assets};
 use crate::juice::{apply_camera_shake, apply_hitstop, CombatFeel};
 use crate::fx::{
     advance_hue, apply_background, fx_debug_menu, toggle_fx_menu, FxPalette,
@@ -102,7 +102,7 @@ fn main() {
         .add_systems(Update, (apply_hitstop, apply_camera_shake))
         .add_systems(Update, (advance_hue, apply_background, toggle_fx_menu))
         .add_systems(EguiPrimaryContextPass, fx_debug_menu)
-        .add_systems(Update, (animate_slashes, animate_shockwaves, animate_squash, animate_hit_flash, fade_ghosts))
+        .add_systems(Update, (animate_slashes, animate_shockwaves, animate_sparks, animate_squash, animate_hit_flash, fade_ghosts))
         .add_systems(Update, (move_bullets, despawn_expired_bullets))
 
         // Story intro
@@ -217,7 +217,7 @@ fn setup_game(mut commands: Commands,
     // Small controls reminder.
     commands.spawn((
         DespawnOnExit(GameState::Playing),
-        Text::new("WASD move  |  TAB lock  |  E attack  |  Q parry (hold: block)  |  SPACE dodge  |  ESC menu"),
+        Text::new("WASD move  |  TAB lock  |  E attack  |  Q parry  |  SPACE dodge"),
         TextFont::from_font_size(11.0),
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35)),
         Node {

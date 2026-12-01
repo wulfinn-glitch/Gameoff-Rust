@@ -17,16 +17,14 @@ at them**.
 | Key | Action |
 | --- | --- |
 | `W A S D` | Move |
-| `TAB` | Lock on to / release the nearest Warden |
-| `A` / `D` (locked on) | Circle around the target |
-| Double tap `A` / `D` (locked on) | **Sidestep** around the target |
-| Hold `W` / `S` (locked on) | Close in / back off |
-| Double tap `W` / `S` (locked on) | **Lunge** in / **back-step** out |
-| `SPACE` | **Dodge** (brief invulnerability) |
-| `E` | Attack (tap again in rhythm for a 3-hit combo) |
-| `Q` (tap) | **Parry**: perfect timing deflects the bullet back and restores posture |
-| `Q` (hold) | **Block**: stops bullets but drains posture; at 0 posture you take damage |
-| `ESC` | Back to menu |
+| `TAB` | Lock on to the nearest Warden |
+| `E` | Attack (keep tapping for a 3-hit combo) |
+| `SPACE` | Dodge (you're invulnerable for a moment) |
+| `Q` | Parry: tap right as a bullet hits to send it back |
+
+**Advanced:** hold `Q` to block (drains posture). While locked on, double-tap
+`A`/`D` to sidestep and double-tap `W`/`S` to lunge or back-step. `ESC` returns to
+the menu.
 
 Debug keys: `F1` debug view (hitboxes, ranges, FPS), `F2` effects palette editor,
 `F` (debug only) force every enemy to fire.
@@ -145,9 +143,9 @@ flashes, and a lock-on reticle.
 ## Credits
 
 - Design, code and art direction: **Kshitij Aucharmal**
-- Fonts: [Chakra Petch](https://fonts.google.com/specimen/Chakra+Petch) and
-  [Bungee](https://fonts.google.com/specimen/Bungee), both under the SIL Open Font
-  License (`assets/fonts/*-OFL.txt`)
+- Fonts: [Luckiest Guy](https://fonts.google.com/specimen/Luckiest+Guy) (Apache 2.0)
+  and [Lilita One](https://fonts.google.com/specimen/Lilita+One) (SIL OFL 1.1).
+  Licenses are in `assets/fonts/`
 - Engine: [Bevy](https://bevyengine.org). Physics: [Rapier](https://rapier.rs).
   Text effects: [bevy_pretty_text](https://github.com/void-scape/bevy_pretty_text).
 

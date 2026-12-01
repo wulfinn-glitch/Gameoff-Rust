@@ -591,3 +591,139 @@ mod tests {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Attack slashes v2: one bold crescent + a thin echo, attached to the swinger
+// so they travel with the lunge, plus spark streaks on impact.
+// ---------------------------------------------------------------------------
+
+impl SlashShape {
+    /// Bold crescent for a combo step. Steps alternate direction; the
+    /// finisher is a wide, heavy sweep.
+    pub fn crescent(step: u8) -> Self {
+        let base = Self {
+            radius: 58.0,
+            thickness: 15.0,
+            taper: 1.0,
+            arc: 2.5,
+            bow: 8.0,
+            tilt: 0.0,
+            flip: 1.0,
+            grow: 18.0,
+            spin: 0.35,
+            hot: 1.0,
+            color: Color::WHITE,
+            segments: 40,
+        };
+        match step {
+            0 => Self { tilt: 0.15, ..base },
+            1 => Self { flip: -1.0, tilt: -0.15, spin: -0.35, ..base },
+            _ => Self {
+                radius: 66.0,
+                thickness: 21.0,
+                arc: 3.6,
+                grow: 30.0,
+                spin: 0.6,
+                segments: 56,
+                ..base
+            },
+        }
+    }
+}
+
+/// Spawn a slash parented to `parent`, aimed along the parent's local +Y.
+pub fn spawn_slash_attached(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    assets: &SlashAssets,
+    parent: Entity,
+    shape: SlashShape,
+    lifetime: f32,
+) {
+    let mesh = meshes.add(Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    ));
+    commands.spawn((
+        Mesh2d(mesh.clone()),
+        MeshMaterial2d(assets.material.clone()),
+        Transform::from_xyz(0.0, 0.0, 5.0),
+        ChildOf(parent),
+        Slash {
+            shape,
+            timer: Timer::from_seconds(lifetime, TimerMode::Once),
+            mesh,
+        },
+    ));
+}
+
+/// A short glowing streak that flies out and fades.
+#[derive(Component)]
+pub struct Spark {
+    vel: Vec2,
+    timer: Timer,
+    len: f32,
+}
+
+/// Burst of sparks from `pos`, spraying along `dir` within `spread` radians.
+pub fn spawn_sparks(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ColorMaterial>,
+    pos: Vec2,
+    dir: Vec2,
+    spread: f32,
+    count: usize,
+    speed: f32,
+    color: Color,
+    seed: u64,
+) {
+    let mut rng = Rng::new(seed);
+    let base = if dir.length_squared() > 1e-6 { dir.to_angle() } else { 0.0 };
+    let mesh = meshes.add(Rectangle::new(1.0, 1.0));
+    for _ in 0..count {
+        let a = base + rng.range(-spread, spread);
+        let v = Vec2::from_angle(a) * speed * rng.range(0.45, 1.15);
+        let life = rng.range(0.16, 0.32);
+        commands.spawn((
+            Mesh2d(mesh.clone()),
+            MeshMaterial2d(materials.add(ColorMaterial {
+                color,
+                alpha_mode: bevy::sprite_render::AlphaMode2d::Blend,
+                ..default()
+            })),
+            Transform::from_xyz(pos.x, pos.y, 6.0),
+            Spark {
+                vel: v,
+                timer: Timer::from_seconds(life, TimerMode::Once),
+                len: rng.range(10.0, 22.0),
+            },
+        ));
+    }
+}
+
+pub fn animate_sparks(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut sparks: Query<(Entity, &mut Spark, &mut Transform, &MeshMaterial2d<ColorMaterial>)>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    let dt = time.delta_secs();
+    for (e, mut s, mut tf, mat) in &mut sparks {
+        s.timer.tick(time.delta());
+        let k = 1.0 - s.timer.fraction();
+        let v = s.vel;
+        tf.translation += (v * dt).extend(0.0);
+        s.vel *= (-7.0 * dt).exp();
+        tf.rotation = Quat::from_rotation_z(v.to_angle());
+        // Long and thin while fast, shrinking to a dot.
+        let speed = v.length();
+        tf.scale = Vec3::new(s.len * k * (0.4 + speed / 900.0), 3.0 * k + 0.5, 1.0);
+        if let Some(m) = materials.get_mut(&mat.0) {
+            m.color.set_alpha(k);
+        }
+        if s.timer.is_finished() {
+            commands.entity(e).despawn();
+        }
+    }
+}

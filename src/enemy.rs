@@ -26,6 +26,8 @@ pub struct Enemy{
     pub turn_speed: f32,
     pub preferred_player_range: Vec2, // How far it prefers the player to be
     pub player_in_range: bool,
+    /// +1 / -1: which way this enemy circles when the player crowds it.
+    pub strafe: f32,
 }
 
 #[derive(Component)]
@@ -126,10 +128,11 @@ impl Default for Enemy{
             velocity: Vec2::default(),
             hitbox_radius: 34.0,
             player_detect_dist: 700.0,
-            move_speed: 90.0,
+            move_speed: 110.0,
             turn_speed: 8.0,
-            preferred_player_range: Vec2::new(170.0, 280.0),
+            preferred_player_range: Vec2::new(130.0, 280.0),
             player_in_range: false,
+            strafe: 1.0,
         }
     }
 }
@@ -142,22 +145,43 @@ pub fn move_to_preferred_dist(
     let Ok(player_transform) = player_query.single() else { return; };
     let dt = time.delta_secs();
 
-    for (enemy_transform, enemy, mut vel, mut knock) in enemy_query.iter_mut() {
+    for (enemy_transform, mut enemy, mut vel, mut knock) in enemy_query.iter_mut() {
         let pos = enemy_transform.translation.truncate();
         let away = pos - player_transform.translation.truncate();
         let dist = away.length();
         let direction = away.normalize_or_zero();
 
-        let mut desired = Vec2::ZERO;
+        // Each enemy strafes in its own direction around the player.
+        let tangent = Vec2::new(-direction.y, direction.x) * enemy.strafe;
+
+        let mut steer = Vec2::ZERO;
         if dist < enemy.preferred_player_range.x {
-            desired = direction * enemy.move_speed;
+            // Too close: slide sideways while easing back, instead of
+            // running straight away (which dragged a locked-on player along).
+            let t = 1.0 - (dist / enemy.preferred_player_range.x).clamp(0.0, 1.0);
+            steer = tangent * 0.8 + direction * (0.25 + 0.5 * t);
         } else if dist > enemy.preferred_player_range.y && dist <= enemy.player_detect_dist {
-            desired = -direction * enemy.move_speed;
+            steer = -direction;
         }
 
-        // Keep inside the arena.
-        if pos.x.abs() > ARENA_HALF { desired.x = -pos.x.signum() * enemy.move_speed; }
-        if pos.y.abs() > ARENA_HALF { desired.y = -pos.y.signum() * enemy.move_speed; }
+        // Soft walls: the closer to the edge, the harder it steers back to the
+        // middle, so enemies never get pinned in corners.
+        let edge = ARENA_HALF * 0.7;
+        let over = Vec2::new(
+            ((pos.x.abs() - edge) / (ARENA_HALF - edge)).clamp(0.0, 1.5) * -pos.x.signum(),
+            ((pos.y.abs() - edge) / (ARENA_HALF - edge)).clamp(0.0, 1.5) * -pos.y.signum(),
+        );
+        steer += over * 1.6;
+        // Strafing into a wall: switch circling direction.
+        if over.length_squared() > 0.04 && tangent.dot(over) < 0.0 {
+            enemy.strafe = -enemy.strafe;
+        }
+        // If being pushed into a wall, strafe out along it rather than stopping.
+        if over.length_squared() > 0.0 && steer.dot(direction) > 0.0 {
+            steer -= direction * steer.dot(direction) * 0.8;
+        }
+
+        let desired = steer.clamp_length_max(1.0) * enemy.move_speed;
 
         // Ease into the desired velocity instead of snapping.
         let base = vel.linvel - knock.0;
@@ -365,7 +389,10 @@ pub fn spawn_enemy(
     materials: &mut Assets<ColorMaterial>,
     transform: Transform
 ) {
-    let base_enemy = Enemy::default();
+    let base_enemy = Enemy {
+        strafe: if transform.translation.x >= 0.0 { -1.0 } else { 1.0 },
+        ..default()
+    };
     let r = base_enemy.hitbox_radius;
 
     let visual = commands
@@ -390,6 +417,7 @@ pub fn spawn_enemy(
     let enemy = commands.spawn((
         DespawnOnExit(GameState::Playing),
         transform,
+        Visibility::default(),
         RigidBody::KinematicVelocityBased,
         GravityScale(0.0),
         Collider::ball(r),

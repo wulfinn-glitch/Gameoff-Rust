@@ -10,20 +10,14 @@ use crate::states::GameState;
 /// Each entry is one page, in `bevy_pretty_text` syntax:
 /// `[text](effect, color)` styles a span, `|0.5|` pauses the typewriter.
 const PAGES: &[&str] = &[
-    "Long ago, the grid was quiet.|0.6|\nJust light, and lines, and silence.",
-    "Then the [Wardens](red, shake(0.6)) came.|0.5|\nThey did not talk.|0.4| They only fired.",
-    "Everyone ran.|0.6|\nOne small blob did [not](yellow).",
-    "He walked the grid with [W A S D](bounce, yellow).",
-    "When a Warden caught his eye,|0.3|\nhe pressed [TAB](bounce, yellow) and never looked away.",
-    "Locked on, [A](bounce, yellow) and [D](bounce, yellow) carried him around his foe.|0.4|\nA quick double tap was a [sidestep](wave, aqua).",
-    "Double tap [W](bounce, yellow) to lunge in.|0.3|\nDouble tap [S](bounce, yellow) to slip away.|0.3|\nOr just hit [SPACE](bounce, yellow) to dodge.",
-    "In those days,|0.3| he struck back with [E](bounce, yellow).|0.4|\nThree times, if he was quick.",
-    "And when the bullets came,|0.3|\nhe tapped [Q](bounce, aqua) at the [last moment](wave, aqua)|0.3|\nand sent them home.",
-    "Holding [Q](bounce, aqua) would only block.|0.4|\nAnd blocking wears you [down](red).",
-    "This is how he did it.",
+    "The grid was quiet.|0.4|\nThen the [Wardens](red, shake(0.6)) came.",
+    "One small blob [stood his ground](yellow).",
+    "[W A S D](bounce, yellow) to move.|0.3|\n[TAB](bounce, yellow) to lock on.",
+    "[E](bounce, yellow) to strike.|0.3|\n[SPACE](bounce, yellow) to dodge.",
+    "Tap [Q](bounce, aqua) right as a bullet hits\nto send it [back](wave, aqua).",
 ];
 
-const TYPE_SPEED: f32 = 34.0;
+const TYPE_SPEED: f32 = 48.0;
 
 #[derive(Resource, Default)]
 pub struct StoryProgress {

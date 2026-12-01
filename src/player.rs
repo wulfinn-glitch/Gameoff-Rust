@@ -20,7 +20,7 @@ use crate::health::Health;
 use crate::uibar::*;
 use crate::helpers::{DoublePressTracker, GROUP_ENEMY, GROUP_HITBOX, GROUP_PLAYER};
 use crate::posture::Posture;
-use crate::slash::{spawn_shockwave, spawn_slash, spawn_slash_cluster, SlashAssets, SlashShape};
+use crate::slash::{spawn_shockwave, spawn_slash, spawn_slash_attached, spawn_slash_cluster, spawn_sparks, SlashAssets, SlashShape};
 use crate::juice::CombatFeel;
 use crate::fx::FxPalette;
 use crate::enemy::{Knockback, Visual};
@@ -343,6 +343,7 @@ pub fn spawn_player(
     let player = commands.spawn((
         DespawnOnExit(GameState::Playing),
         transform,
+        Visibility::default(),
         Visual(visual),
         RigidBody::Dynamic,
         GravityScale(0.0),
@@ -468,9 +469,11 @@ pub fn resolve_attack_hits(
     mut already_hit: Local<HashSet<Entity>>,
     mut fx: ResMut<GridFx>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     assets: Res<SlashAssets>,
     palette: Res<FxPalette>,
     mut feel: ResMut<CombatFeel>,
+    mut seed: Local<u64>,
 ) {
     let Ok((action, player_transform, combo)) = player_q.single() else { return; };
     let player_pos = player_transform.translation.truncate();
@@ -521,6 +524,19 @@ pub fn resolve_attack_hits(
                 dir,
                 spark,
                 0.16,
+            );
+            *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            spawn_sparks(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                enemy_pos - dir * 20.0,
+                dir,
+                if finisher { 1.1 } else { 0.7 },
+                if finisher { 16 } else { 9 },
+                if finisher { 900.0 } else { 650.0 },
+                palette.spark_color(),
+                *seed,
             );
             if finisher {
                 // Last hit of the chain: heavier everything.
@@ -613,10 +629,10 @@ pub fn spawn_action_effects(
     palette: Res<FxPalette>,
     mut feel: ResMut<CombatFeel>,
     mut seed: Local<u64>,
-    mut player_q: Query<(&Transform, &PlayerAction, &Combo, &mut Player, &Visual), Changed<PlayerAction>>,
+    mut player_q: Query<(Entity, &Transform, &PlayerAction, &Combo, &mut Player, &Visual), Changed<PlayerAction>>,
     mut squash_q: Query<&mut Squash>,
 ) {
-    for (transform, action, combo, mut player, visual) in &mut player_q {
+    for (player_entity, transform, action, combo, mut player, visual) in &mut player_q {
         let mut squash = squash_q.get_mut(visual.0).ok();
         let pos = transform.translation.truncate();
         let facing = transform.local_y().xy().normalize_or_zero();
@@ -630,41 +646,31 @@ pub fn spawn_action_effects(
                 // Step into the swing.
                 player.lunge = facing * (300.0 + combo.step as f32 * 90.0);
                 if let Some(sq) = squash.as_mut() { sq.stretch(0.45 + combo.step as f32 * 0.12); }
-                *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                let count = 3 + combo.step as usize;
-                let mut shape = SlashShape::for_step(combo.step);
+                // One bold crescent riding with the player, plus a thin echo
+                // just outside it for depth.
+                let finisher = combo.step + 1 >= combo.max;
+                let mut shape = SlashShape::crescent(combo.step);
                 shape.color = palette.attack_color();
-                spawn_slash_cluster(
-                    &mut commands,
-                    &mut meshes,
-                    &assets,
-                    pos,
-                    facing,
-                    shape,
-                    0.16,
-                    count,
-                    *seed ^ (combo.step as u64).wrapping_mul(0x2545_F491_4F6C_DD1D),
-                );
+                let life = if finisher { 0.26 } else { 0.2 };
+                spawn_slash_attached(&mut commands, &mut meshes, &assets, player_entity, shape, life);
+
+                let mut echo = shape;
+                echo.radius += 16.0;
+                echo.thickness *= 0.28;
+                echo.grow *= 1.6;
+                echo.hot = 0.6;
+                spawn_slash_attached(&mut commands, &mut meshes, &assets, player_entity, echo, life * 1.25);
                 // Tiny kick on every swing; landing a hit adds more.
                 feel.punch(0.08, 0.0);
                 feel.kick(facing, 90.0 + combo.step as f32 * 40.0);
             }
             PlayerAction::ParryActive => {
-                *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-                // A couple of overlapping shield arcs.
+                // One clean shield arc in front of the player.
                 let mut shape = SlashShape::parry_arc();
                 shape.color = palette.parry_color();
-                spawn_slash_cluster(
-                    &mut commands,
-                    &mut meshes,
-                    &assets,
-                    pos,
-                    facing,
-                    shape,
-                    0.16,
-                    2,
-                    *seed,
-                );
+                shape.thickness = 6.0;
+                shape.taper = 0.85;
+                spawn_slash_attached(&mut commands, &mut meshes, &assets, player_entity, shape, 0.18);
                 feel.punch(0.05, 0.0);
                 if let Some(sq) = squash.as_mut() { sq.pop(-0.2); }
             }
@@ -784,6 +790,18 @@ pub fn resolve_parry(
                 //     *seed ^ 0x1234_5678,
                 // );
 
+                spawn_sparks(
+                    &mut commands,
+                    &mut meshes,
+                    &mut materials,
+                    pos,
+                    dir,
+                    0.9,
+                    12,
+                    800.0,
+                    palette.parry_color(),
+                    *seed ^ 0x5A5A,
+                );
                 // Freeze the world for a beat so the parry reads.
                 feel.punch(0.6, 0.14);
                 feel.zoom_punch(0.06);
@@ -997,6 +1015,14 @@ pub fn orbital_movement(
         player.dash(dir, DODGE_SPEED, side != 0.0);
     }
 
+    // The orbit radius is only held while you're actively circling (or
+    // closing in / backing off). Standing still means standing still, so a
+    // retreating enemy no longer drags you after it.
+    let adjusting = keys.any_pressed([KeyCode::KeyW, KeyCode::KeyS]);
+    let circling = side != 0.0 || (player.dashing() && player.dash_keeps_radius);
+    if !adjusting && !circling {
+        mover.distance = current_distance.clamp(MIN_ORBIT, MAX_ORBIT);
+    }
     // A forward/back dash changes the orbit radius to wherever it ends.
     if player.dashing() && !player.dash_keeps_radius {
         mover.distance = current_distance.clamp(MIN_ORBIT, MAX_ORBIT);
@@ -1005,7 +1031,8 @@ pub fn orbital_movement(
     let speed_mult = if matches!(action, PlayerAction::AttackWindup | PlayerAction::AttackActive) { 0.35 } else { 1.0 };
     let orbit_vel = tangent * side * mover.speed_orbit * speed_mult;
     // Spring back onto the orbit circle so circling doesn't drift outward.
-    let radial_vel = -dir_outward * (current_distance - mover.distance) * 7.0;
+    let radial_vel = (-dir_outward * (current_distance - mover.distance) * 6.0)
+        .clamp_length_max(mover.step_amount);
 
     let target_vel = orbit_vel + radial_vel;
     let k = 1.0 - (-MOVE_ACCEL * dt).exp();

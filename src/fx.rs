@@ -36,7 +36,8 @@ pub struct FxPalette {
 impl Default for FxPalette {
     fn default() -> Self {
         Self {
-            background: Color::srgb(0.045, 0.05, 0.06),
+            // Slightly tinted so the hue cycle visibly shifts the backdrop too.
+            background: Color::hsl(40.0, 0.45, 0.045),
             grid_line: Color::hsl(40.0, 0.7, 0.45),
             grid_impact: Color::hsl(45.0, 0.9, 0.78),
             attack: Color::srgb(1.0, 0.83, 0.50),
@@ -45,8 +46,9 @@ impl Default for FxPalette {
             deflect: Color::srgb(0.55, 1.0, 0.95),
             hit_flash: Color::srgb(1.0, 1.0, 1.0),
             reticle: Color::srgb(0.42, 1.0, 0.92),
-            hue_cycle: false,
-            hue_speed: 0.05,
+            hue_cycle: true,
+            // One full trip round the colour wheel every ~70 s.
+            hue_speed: 0.014,
             hue: 0.0,
             menu_open: false,
         }
@@ -102,7 +104,8 @@ impl FxPalette {
 }
 
 /// Advance the shared hue offset while the cycle is enabled.
-pub fn advance_hue(time: Res<Time>, mut palette: ResMut<FxPalette>) {
+/// Uses the real clock so hitstop/slow-mo never stalls the drift.
+pub fn advance_hue(time: Res<Time<Real>>, mut palette: ResMut<FxPalette>) {
     if palette.hue_cycle {
         palette.hue = (palette.hue + time.delta_secs() * palette.hue_speed).rem_euclid(1.0);
     } else {
