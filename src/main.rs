@@ -12,6 +12,9 @@ pub mod slash;
 pub mod juice;
 pub mod lockon_ui;
 pub mod fx;
+pub mod story;
+pub mod menu;
+pub mod fonts;
 
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
@@ -26,6 +29,7 @@ use bevy_pretty_text::prelude::*;
 use player::*;
 use crate::bullet::*;
 use crate::enemy::*;
+use crate::player::{player_death, spawn_dash_ghosts, fade_ghosts};
 use crate::config::{sync_rapier_debug, DebugMode, toggle_debug_mode};
 use crate::grid::{spawn_grid, GridFx, GridMaterial, update_grid};
 use crate::health::{monitor_health, Health};
@@ -38,17 +42,23 @@ use crate::fx::{
 };
 use crate::lockon_ui::{setup_lock_ui, tint_reticle, update_lock_reticle, LockUi};
 use crate::uibar::update_stat_bar;
+use crate::juice::animate_squash;
+use crate::menu::{animate_menu, enter_menu, menu_input, GAME_TITLE};
+use crate::states::{back_to_menu, GameState};
+use crate::story::{advance_story, enter_story};
 
 fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins
         .set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Game Off Gamejam".into(),
+                title: GAME_TITLE.into(),
                 resolution: WindowResolution::new(800, 800),
                 mode: WindowMode::Windowed,
-                present_mode: PresentMode::AutoNoVsync,
+                present_mode: PresentMode::AutoVsync,
                 resizable: false,
+                // Web build: fill the itch.io canvas.
+                fit_canvas_to_parent: true,
                 ..default()
             }),
             ..default()
@@ -58,57 +68,71 @@ fn main() {
                 ..default()
             }.into(),
             ..default()
-        }) )
+        }) );
+    fonts::install_fonts(&mut app);
+    app
         .add_plugins(FrameTimeDiagnosticsPlugin::default()) // <--- Required for FPS data
         .add_plugins(RapierPhysicsPlugin::<NoUserData>::pixels_per_meter(100.0))
         .add_plugins(RapierDebugRenderPlugin::default().disabled())
         .add_plugins(EguiPlugin::default())
         .add_plugins(PrettyTextPlugin)
         .add_plugins(Material2dPlugin::<GridMaterial>::default())
-        // .add_plugins(WorldInspectorPlugin::new())
 
         // Resources
         .insert_resource(ClearColor(Color::srgb(0.08, 0.08, 0.12)))
         .insert_resource(DoublePressTracker::default())
-        .insert_resource(DebugMode(true))
+        .insert_resource(DebugMode(false))
 
         .init_resource::<GridFx>()
         .init_resource::<CombatFeel>()
         .init_resource::<LockUi>()
         .init_resource::<FxPalette>()
+        .init_resource::<Waves>()
 
-        // States
-        // .insert_state(MyPausedState::default())
+        .init_state::<GameState>()
 
-        // Configure state sets
-        // .configure_sets(Update, MyGamplaySet
-        //         .run_if(in_state(MyPausedState::Running))
-        // )
-
-        // Systems
+        // Always-on: camera, background, effects, debug toggles
+        .add_systems(Startup, (setup_camera, spawn_grid, setup_slash_assets, setup_fps_counter, setup_lock_ui))
         .add_systems(
             Update,
             (sync_rapier_debug.run_if(resource_changed::<DebugMode>),
              toggle_debug_mode)
         )
-        .add_systems(Startup, spawn_grid)
-        .add_systems(Startup, setup)
-        .add_systems(Startup, setup_slash_assets)
-        .add_systems(Startup, setup_fps_counter)
-        .add_systems(Startup, setup_lock_ui)
+        .add_systems(Update, (update_grid, show_fps))
+        .add_systems(Update, (apply_hitstop, apply_camera_shake))
+        .add_systems(Update, (advance_hue, apply_background, toggle_fx_menu))
+        .add_systems(EguiPrimaryContextPass, fx_debug_menu)
+        .add_systems(Update, (animate_slashes, animate_shockwaves, animate_squash, animate_hit_flash, fade_ghosts))
+        .add_systems(Update, (move_bullets, despawn_expired_bullets))
 
-        // Helpers
-        .add_systems(Update, update_grid)
-        .add_systems(Update, show_fps)
-        .add_systems(Update, monitor_health)
-        .add_systems(Update, update_stat_bar::<Health>)
-        .add_systems(Update, update_stat_bar::<Posture>)
-        .add_systems(Update, recover_posture)
+        // Story intro
+        .add_systems(OnEnter(GameState::Story), enter_story)
+        .add_systems(Update, advance_story.run_if(in_state(GameState::Story)))
 
-        // Player systems
-        .add_systems(Update, normal_movement)
-        .add_systems(Update, orbital_movement)
-        .add_systems(Update, find_closest_enemy)
+        // Main menu
+        .add_systems(OnEnter(GameState::Menu), enter_menu)
+        .add_systems(Update, (menu_input, animate_menu).run_if(in_state(GameState::Menu)))
+
+        // Gameplay
+        .add_systems(OnEnter(GameState::Playing), setup_game)
+        .add_systems(OnExit(GameState::Playing), reset_time)
+        .add_systems(Update, (
+            monitor_health,
+            update_stat_bar::<Health>,
+            update_stat_bar::<Posture>,
+            recover_posture,
+            back_to_menu,
+            simulate_damage,
+            simulate_posture_damage,
+        ).run_if(in_state(GameState::Playing)))
+        .add_systems(Update, (
+            normal_movement,
+            orbital_movement,
+            find_closest_enemy,
+            spawn_dash_ghosts,
+            debug_action,
+            draw_detect_dist,
+        ).run_if(in_state(GameState::Playing)))
         .add_systems(Update, (
             start_action,
             tick_action,
@@ -118,34 +142,32 @@ fn main() {
             resolve_parry,
             receive_bullet_hits,
             flash_attack_swing,
-        ).chain())
-        .add_systems(Update, (apply_hitstop, apply_camera_shake))
-        .add_systems(Update, (advance_hue, apply_background, toggle_fx_menu))
-        .add_systems(EguiPrimaryContextPass, fx_debug_menu)
-        .add_systems(Update, (animate_slashes, animate_shockwaves))
-        .add_systems(Update, debug_action)
-
-        // Enemy Systems
-        .add_systems(Update, detect_player_in_range)
-        .add_systems(Update, target_closest_enemy)
-        .add_systems(Update, lock_unlock_closest_enemy)
-        .add_systems(Update, update_lock_reticle.after(lock_unlock_closest_enemy))
-        .add_systems(Update, tint_reticle)
-        .add_systems(Update, move_to_preferred_dist)
-        .add_systems(Update, animate_hit_flash)
-
-        // Projectile System
-        .add_systems(Update, shoot_player)
-        .add_systems(Update, move_bullets)
-        .add_systems(Update, despawn_expired_bullets)
-
-        // Debug
-        .add_systems(Update, simulate_damage)
-        .add_systems(Update, simulate_posture_damage)
-
-        // .add_systems(Startup, spawn_text)
-        .add_systems(Update, draw_detect_dist) // Run if debug on
+            enemy_death,
+            player_death,
+        ).chain().run_if(in_state(GameState::Playing)))
+        .add_systems(Update, (
+            detect_player_in_range,
+            target_closest_enemy,
+            lock_unlock_closest_enemy,
+            update_lock_reticle.after(lock_unlock_closest_enemy),
+            tint_reticle,
+            move_to_preferred_dist,
+            enemy_shooting,
+            shoot_player,
+            update_enemy_health_bars,
+            respawn_waves,
+        ).run_if(in_state(GameState::Playing)))
         .run();
+}
+
+fn setup_camera(mut commands: Commands) {
+    commands.spawn((Camera2d, Msaa::Sample4));
+}
+
+/// Leaving a fight mid-hitstop must not leave the world slowed down.
+fn reset_time(mut virtual_time: ResMut<Time<Virtual>>, mut feel: ResMut<CombatFeel>) {
+    virtual_time.set_relative_speed(1.0);
+    *feel = CombatFeel::default();
 }
 
 fn simulate_damage(
@@ -169,31 +191,45 @@ fn simulate_posture_damage(
     }
 }
 
-fn setup(mut commands: Commands,
+fn setup_game(mut commands: Commands,
                 mut meshes: ResMut<Assets<Mesh>>,
-                mut materials: ResMut<Assets<ColorMaterial>>)
+                mut materials: ResMut<Assets<ColorMaterial>>,
+                mut waves: ResMut<Waves>)
 {
-    // Spawn Camera Bundle (Bundles can always be accessed by the Transform)
-    commands.spawn((Camera2d, Msaa::Sample4));
+    *waves = Waves::default();
 
-    // Spawn a root UI container (e.g., stacked vertically with row_gap)
+    // Root UI container for the player's bars.
     let ui_root = commands
-        .spawn(Node {
-            width: Val::Percent(100.0),
-            height: Val::Percent(100.0),
-            flex_direction: FlexDirection::Column,
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            row_gap: Val::Px(24.0),
-            ..default()
-        })
+        .spawn((
+            DespawnOnExit(GameState::Playing),
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(24.0),
+                ..default()
+            },
+        ))
         .id();
 
-    spawn_player(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(0.0, -320.0, 0.0), ui_root);
+    // Small controls reminder.
+    commands.spawn((
+        DespawnOnExit(GameState::Playing),
+        Text::new("WASD move  |  TAB lock  |  E attack  |  Q parry (hold: block)  |  SPACE dodge  |  ESC menu"),
+        TextFont::from_font_size(11.0),
+        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(10.0),
+            width: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        TextLayout::new_with_justify(Justify::Center),
+    ));
 
-    // spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(-200.0, 320.0, 0.0));
-    // spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(200.0, 320.0, 0.0));
-    spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(0.0, 220.0, 0.0));
-    // spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(-200.0, 120.0, 0.0));
-
+    spawn_player(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(0.0, -220.0, 0.0), ui_root);
+    spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(0.0, 200.0, 0.0));
 }

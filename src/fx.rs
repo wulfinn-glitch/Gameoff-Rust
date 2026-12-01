@@ -48,7 +48,7 @@ impl Default for FxPalette {
             hue_cycle: false,
             hue_speed: 0.05,
             hue: 0.0,
-            menu_open: true,
+            menu_open: false,
         }
     }
 }

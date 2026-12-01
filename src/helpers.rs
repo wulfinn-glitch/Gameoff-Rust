@@ -63,15 +63,19 @@ pub fn show_fps(
     time: Res<Time>,
     mut timer: ResMut<FpsUpdateTimer>,
     diagnostics: Res<DiagnosticsStore>,
-    mut query: Query<&mut Text, With<FpsText>>,
+    mut query: Query<(&mut Text, &mut Visibility), With<FpsText>>,
+    debug: Res<crate::config::DebugMode>,
 ) {
+    for (_, mut vis) in &mut query {
+        *vis = if debug.0 { Visibility::Inherited } else { Visibility::Hidden };
+    }
 
     timer.0.tick(time.delta());
     if !timer.0.just_finished() {
         return;
     }
 
-    for mut text in &mut query {
+    for (mut text, _) in &mut query {
         if let Some(fps) = diagnostics.get(&FrameTimeDiagnosticsPlugin::FPS) {
             if let Some(value) = fps.smoothed() {
                 **text = format!("FPS {:.1}", value);

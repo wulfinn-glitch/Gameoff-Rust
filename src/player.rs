@@ -23,6 +23,9 @@ use crate::posture::Posture;
 use crate::slash::{spawn_shockwave, spawn_slash, spawn_slash_cluster, SlashAssets, SlashShape};
 use crate::juice::CombatFeel;
 use crate::fx::FxPalette;
+use crate::enemy::{Knockback, Visual};
+use crate::juice::Squash;
+use crate::states::GameState;
 
 #[derive(Component)]
 pub struct Player {
@@ -32,6 +35,15 @@ pub struct Player {
     pub hitbox_radius: f32,
     pub locked_on: bool,
     pub turn_speed: f32,
+    /// Decaying burst velocity from dodges, sidesteps and lunges.
+    pub dash_vel: Vec2,
+    /// Sidesteps stay on the orbit circle; lunges/back-steps change it.
+    pub dash_keeps_radius: bool,
+    /// Small forward push while attacking.
+    pub lunge: Vec2,
+    /// Seconds of invulnerability left (dodge i-frames).
+    pub invuln: f32,
+    pub dodge_cooldown: f32,
 }
 
 #[derive(Component, Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,22 +109,6 @@ impl Cooldowns {
     }
 }
 
-pub struct DashState {
-    pub timer: Timer,
-    pub direction: Vec2,
-    pub dash_time: f32
-}
-
-impl Default for DashState {
-    fn default() -> Self {
-        Self {
-            timer: Timer::default(),
-            direction: Vec2::ZERO,
-            dash_time: 0.3,
-        }
-    }
-}
-
 #[derive(Component)]
 pub struct OrbitalMover {
     pub target: Vec2,
@@ -126,10 +122,15 @@ impl Default for Player {
         Self{
             velocity: Vec2::default(),
             acceleration: Vec2::default(),
-            speed: 150.0,
+            speed: 230.0,
             hitbox_radius: 20.0,
             locked_on: false,
-            turn_speed: 40.0,
+            turn_speed: 30.0,
+            dash_vel: Vec2::ZERO,
+            dash_keeps_radius: false,
+            lunge: Vec2::ZERO,
+            invuln: 0.0,
+            dodge_cooldown: 0.0,
         }
     }
 }
@@ -139,15 +140,16 @@ impl Default for OrbitalMover {
         Self {
             target: Vec2::default(),
             distance: 0.0,
-            speed_orbit: 120.0,
-            step_amount: 500.0,
+            speed_orbit: 240.0,
+            step_amount: 170.0,
         }
     }
 }
 
 // Systems ----------------------------------------------------------------------------------------------------
 
-pub fn debug_action(query: Query<&PlayerAction, Changed<PlayerAction>>){
+pub fn debug_action(query: Query<&PlayerAction, Changed<PlayerAction>>, debug: Res<DebugMode>){
+    if !debug.0 { return; }
     for action in &query{
         println!("PlayerAction: {action:?}");
     }
@@ -307,6 +309,8 @@ pub fn start_action(
     }
 }
 
+pub const PLAYER_COLOR: Color = Color::srgb(0.82, 0.86, 0.95);
+
 pub fn spawn_player(
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
@@ -318,10 +322,28 @@ pub fn spawn_player(
     let player = Player::default();
 
     // Spawn Player (Lot of Components)
+    let r = player.hitbox_radius;
+    let visual = commands.spawn((
+        Mesh2d(meshes.add(Circle::new(r))),
+        MeshMaterial2d(materials.add(PLAYER_COLOR)),
+        Transform::from_xyz(0.0, 0.0, 2.0),
+        Squash::default(),
+        children![(
+            // Nose: shows which way you'll swing.
+            Mesh2d(meshes.add(Triangle2d::new(
+                Vec2::new(0.0, r + 11.0),
+                Vec2::new(-8.0, r - 3.0),
+                Vec2::new(8.0, r - 3.0),
+            ))),
+            MeshMaterial2d(materials.add(Color::srgb(0.95, 0.95, 1.0))),
+            Transform::from_xyz(0.0, 0.0, 0.1),
+        )],
+    )).id();
+
     let player = commands.spawn((
+        DespawnOnExit(GameState::Playing),
         transform,
-        Mesh2d(meshes.add(Circle::new(player.hitbox_radius))),
-        MeshMaterial2d(materials.add(Color::srgb(0.3, 0.3, 0.3))),
+        Visual(visual),
         RigidBody::Dynamic,
         GravityScale(0.0),
         Collider::ball(player.hitbox_radius),
@@ -341,6 +363,7 @@ pub fn spawn_player(
 
         CollisionGroups::new(GROUP_PLAYER, Group::ALL),
     )).id();
+    commands.entity(visual).insert(ChildOf(player));
 
     // Spawn hitboxes
     spawn_hitbox(commands, player, HitboxKind::Attack, 95.0, 75.0);
@@ -440,7 +463,8 @@ pub fn resolve_attack_hits(
     rapier: ReadRapierContext,
     player_q: Query<(&PlayerAction, &Transform, &Combo), With<Player>>,
     hitbox_q: Query<(Entity, &HitboxKind)>,
-    mut enemy_q: Query<(&Transform, &mut Health), With<Enemy>>,
+    mut enemy_q: Query<(&Transform, &mut Health, &mut Knockback, &Visual), With<Enemy>>,
+    mut squash_q: Query<&mut Squash>,
     mut already_hit: Local<HashSet<Entity>>,
     mut fx: ResMut<GridFx>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -467,7 +491,7 @@ pub fn resolve_attack_hits(
 
             let other = if a == sensor { b } else { a };
 
-            let Ok((enemy_transform, mut health)) = enemy_q.get_mut(other) else { continue; };
+            let Ok((enemy_transform, mut health, mut knock, visual)) = enemy_q.get_mut(other) else { continue; };
 
             // One hit per swing per enemy
             if !already_hit.insert(other){
@@ -480,7 +504,7 @@ pub fn resolve_attack_hits(
                 _ => 16,
             };
             health.current -= damage;
-            println!("Enemy Health: {:?}", health.current);
+            let finisher = combo.step + 1 >= combo.max;
 
             let enemy_pos = enemy_transform.translation.truncate();
             let dir = (enemy_pos - player_pos).normalize_or_zero();
@@ -498,14 +522,28 @@ pub fn resolve_attack_hits(
                 spark,
                 0.16,
             );
-            feel.punch(
-                0.35 + combo.step as f32 * 0.05,
-                0.035 + combo.step as f32 * 0.012,
-            );
+            if finisher {
+                // Last hit of the chain: heavier everything.
+                feel.punch(0.6, 0.11);
+                feel.zoom_punch(0.06);
+                feel.kick(dir, 520.0);
+                knock.0 += dir * 620.0;
+                let mut wave = SlashShape::shockwave();
+                wave.color = palette.attack_color();
+                wave.grow = 120.0;
+                spawn_shockwave(&mut commands, &mut meshes, &assets, enemy_pos, wave, 0.3, 0.2);
+            } else {
+                feel.punch(0.28, 0.045 + combo.step as f32 * 0.015);
+                feel.kick(dir, 260.0);
+                knock.0 += dir * 260.0;
+            }
 
-            // White flash on the enemy.
-            commands.entity(other).insert(HitFlash {
-                timer: Timer::from_seconds(0.08, TimerMode::Once),
+            // Squash the enemy away from the hit and flash it.
+            if let Ok(mut squash) = squash_q.get_mut(visual.0) {
+                squash.stretch(if finisher { -0.55 } else { -0.35 });
+            }
+            commands.entity(visual.0).insert(HitFlash {
+                timer: Timer::from_seconds(if finisher { 0.14 } else { 0.09 }, TimerMode::Once),
                 base: ENEMY_COLOR,
             });
         }
@@ -516,7 +554,8 @@ pub fn receive_bullet_hits(
     mut commands: Commands,
     rapier: ReadRapierContext,
     bullet_q: Query<(Entity, &Bullet, &Transform), With<EnemyBullet>>,
-    mut player_q: Query<(&mut Health, &Transform), With<Player>>,
+    mut player_q: Query<(&mut Health, &Player, &Visual), With<Player>>,
+    mut squash_q: Query<&mut Squash>,
     mut fx: ResMut<GridFx>,
     mut feel: ResMut<CombatFeel>,
 ) {
@@ -528,13 +567,23 @@ pub fn receive_bullet_hits(
 
             let other = if a == bullet_entity { b } else { a };
 
-            if let Ok((mut health, _transform)) = player_q.get_mut(other){
+            if let Ok((mut health, player, visual)) = player_q.get_mut(other){
+                // Dodging through bullets is the point of the dodge.
+                if player.invuln > 0.0 { break; }
                 health.current -= bullet.damage;
                 commands.entity(bullet_entity).despawn();
                 let pos = bullet_transform.translation.truncate();
-                let dir = bullet.direction.normalize_or_zero(); // back toward the shooter
+                let dir = bullet.direction.normalize_or_zero();
                 fx.flash(pos, dir, 0.8, 380.0, 0.5);
-                feel.punch(0.6, 0.05);
+                feel.punch(0.55, 0.07);
+                feel.kick(dir, 420.0);
+                if let Ok(mut squash) = squash_q.get_mut(visual.0) {
+                    squash.pop(-0.5);
+                }
+                commands.entity(visual.0).insert(HitFlash {
+                    timer: Timer::from_seconds(0.18, TimerMode::Once),
+                    base: PLAYER_COLOR,
+                });
                 break;
             }
         }
@@ -564,14 +613,23 @@ pub fn spawn_action_effects(
     palette: Res<FxPalette>,
     mut feel: ResMut<CombatFeel>,
     mut seed: Local<u64>,
-    player_q: Query<(&Transform, &PlayerAction, &Combo), (Changed<PlayerAction>, With<Player>)>,
+    mut player_q: Query<(&Transform, &PlayerAction, &Combo, &mut Player, &Visual), Changed<PlayerAction>>,
+    mut squash_q: Query<&mut Squash>,
 ) {
-    for (transform, action, combo) in &player_q {
+    for (transform, action, combo, mut player, visual) in &mut player_q {
+        let mut squash = squash_q.get_mut(visual.0).ok();
         let pos = transform.translation.truncate();
         let facing = transform.local_y().xy().normalize_or_zero();
 
         match action {
+            PlayerAction::AttackWindup => {
+                // Anticipation: pull back before the swing.
+                if let Some(sq) = squash.as_mut() { sq.stretch(-0.22); }
+            }
             PlayerAction::AttackActive => {
+                // Step into the swing.
+                player.lunge = facing * (300.0 + combo.step as f32 * 90.0);
+                if let Some(sq) = squash.as_mut() { sq.stretch(0.45 + combo.step as f32 * 0.12); }
                 *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
                 let count = 3 + combo.step as usize;
                 let mut shape = SlashShape::for_step(combo.step);
@@ -588,7 +646,8 @@ pub fn spawn_action_effects(
                     *seed ^ (combo.step as u64).wrapping_mul(0x2545_F491_4F6C_DD1D),
                 );
                 // Tiny kick on every swing; landing a hit adds more.
-                feel.punch(0.12, 0.0);
+                feel.punch(0.08, 0.0);
+                feel.kick(facing, 90.0 + combo.step as f32 * 40.0);
             }
             PlayerAction::ParryActive => {
                 *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -606,7 +665,8 @@ pub fn spawn_action_effects(
                     2,
                     *seed,
                 );
-                feel.punch(0.08, 0.0);
+                feel.punch(0.05, 0.0);
+                if let Some(sq) = squash.as_mut() { sq.pop(-0.2); }
             }
             _ => {}
         }
@@ -725,7 +785,9 @@ pub fn resolve_parry(
                 // );
 
                 // Freeze the world for a beat so the parry reads.
-                feel.punch(0.7, 0.13);
+                feel.punch(0.6, 0.14);
+                feel.zoom_punch(0.06);
+                feel.kick(-dir, 300.0);
 
                 // Clean circular pressure wave rolling off the player, under
                 // the contact burst and the camera shake.
@@ -752,7 +814,7 @@ pub fn resolve_parry(
                 }
 
                 commands.spawn((
-                    GlobalTransform::default(),
+                    DespawnOnExit(GameState::Playing),
                     Mesh2d(meshes.add(Circle::new(9.0))),
                     MeshMaterial2d(materials.add(palette.deflect_color())),
                     LifeTime(Timer::from_seconds(2.0, TimerMode::Once)),
@@ -774,7 +836,8 @@ pub fn resolve_parry(
                     parry_pop,
                     0.16,
                 );
-                feel.punch(0.3, 0.035);
+                feel.punch(0.3, 0.04);
+                feel.kick(-dir, 200.0);
             }
 
             commands.entity(other).despawn();
@@ -782,28 +845,85 @@ pub fn resolve_parry(
     }
 }
 
+const DODGE_SPEED: f32 = 760.0;
+const SIDESTEP_SPEED: f32 = 640.0;
+const LUNGE_SPEED: f32 = 720.0;
+const DODGE_IFRAMES: f32 = 0.24;
+const DODGE_COOLDOWN: f32 = 0.42;
+/// How quickly dash velocity bleeds off (higher = snappier stop).
+const DASH_DECAY: f32 = 9.0;
+/// How quickly walking velocity reaches its target.
+const MOVE_ACCEL: f32 = 14.0;
+
+fn input_dir(keys: &ButtonInput<KeyCode>) -> Vec2 {
+    let mut d = Vec2::ZERO;
+    if keys.pressed(KeyCode::KeyW) { d.y += 1.0; }
+    if keys.pressed(KeyCode::KeyS) { d.y -= 1.0; }
+    if keys.pressed(KeyCode::KeyA) { d.x -= 1.0; }
+    if keys.pressed(KeyCode::KeyD) { d.x += 1.0; }
+    d.normalize_or_zero()
+}
+
+impl Player {
+    /// Start a dash. Returns false if still on cooldown.
+    fn dash(&mut self, dir: Vec2, speed: f32, keep_radius: bool) -> bool {
+        if self.dodge_cooldown > 0.0 || dir.length_squared() < 1e-6 {
+            return false;
+        }
+        self.dash_vel = dir.normalize() * speed;
+        self.dash_keeps_radius = keep_radius;
+        self.invuln = DODGE_IFRAMES;
+        self.dodge_cooldown = DODGE_COOLDOWN;
+        true
+    }
+
+    fn tick_dash(&mut self, dt: f32) {
+        self.dash_vel *= (-DASH_DECAY * dt).exp();
+        self.lunge *= (-12.0 * dt).exp();
+        self.invuln = (self.invuln - dt).max(0.0);
+        self.dodge_cooldown = (self.dodge_cooldown - dt).max(0.0);
+    }
+
+    pub fn dashing(&self) -> bool {
+        self.dash_vel.length_squared() > 120.0 * 120.0
+    }
+}
+
 pub fn normal_movement(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut Transform, &mut Velocity, &Player, &mut OrbitalMover)>,
+    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &PlayerAction)>,
     time: Res<Time>,
+    mut tracker: ResMut<DoublePressTracker>,
 ){
     let dt = time.delta_secs();
-    let Ok((mut transform, mut velocity, player, _mover)) = query.single_mut() else { return; };
+    let Ok((mut transform, mut velocity, mut player, mut mover, action)) = query.single_mut() else { return; };
 
     // Return if locked on
     if player.locked_on {return;}
+    mover.distance = 0.0;
+    player.tick_dash(dt);
 
-    let mut direction = Vec2::ZERO;
+    let desired = input_dir(&keys);
 
-    if keys.pressed(KeyCode::KeyW) { direction.y += 1.0; }
-    if keys.pressed(KeyCode::KeyS) { direction.y -= 1.0; }
-    if keys.pressed(KeyCode::KeyA) { direction.x -= 1.0; }
-    if keys.pressed(KeyCode::KeyD) { direction.x += 1.0; }
+    // Double tap a direction, or Space, to dodge.
+    let now = time.elapsed_secs();
+    for (key, dir) in [(KeyCode::KeyW, Vec2::Y), (KeyCode::KeyS, -Vec2::Y), (KeyCode::KeyA, -Vec2::X), (KeyCode::KeyD, Vec2::X)] {
+        if tracker.check(key, &keys, now) {
+            player.dash(dir, DODGE_SPEED, false);
+        }
+    }
+    if keys.just_pressed(KeyCode::Space) {
+        let fallback = -transform.local_y().xy();
+        let dir = if desired.length_squared() > 0.0 { desired } else { fallback };
+        player.dash(dir, DODGE_SPEED, false);
+    }
 
-    let desired = direction.normalize_or_zero();
-
-    let target_vel = desired * player.speed;
-    velocity.linvel = target_vel;
+    // Slower while swinging so attacks feel planted.
+    let speed_mult = if matches!(action, PlayerAction::AttackWindup | PlayerAction::AttackActive) { 0.35 } else { 1.0 };
+    let target_vel = desired * player.speed * speed_mult;
+    let k = 1.0 - (-MOVE_ACCEL * dt).exp();
+    player.velocity = player.velocity.lerp(target_vel, k);
+    velocity.linvel = player.velocity + player.dash_vel + player.lunge;
 
     if desired.length_squared() < 1e-6 {
         return;
@@ -817,20 +937,19 @@ pub fn normal_movement(
 
 pub fn orbital_movement(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut Transform, &mut Velocity, &Player, &mut OrbitalMover), Without<Closest>>,
+    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &PlayerAction), Without<Closest>>,
     closest_enemy_query: Query<&Transform, With<Closest>>,
     time: Res<Time>,
     mut tracker: ResMut<DoublePressTracker>,
-    mut dash: Local<DashState>,
 ){
-
     let dt = time.delta_secs();
     let Some(target_enemy) = closest_enemy_query.iter().next() else { return; };
 
-    let Ok((mut transform, mut velocity, player, mut mover)) = query.single_mut() else { return; };
+    let Ok((mut transform, mut velocity, mut player, mut mover, action)) = query.single_mut() else { return; };
 
     // Return if not locked on
     if !player.locked_on {return;}
+    player.tick_dash(dt);
 
     // Set target to closest enemy
     mover.target = target_enemy.translation.truncate();
@@ -844,44 +963,118 @@ pub fn orbital_movement(
         return;
     }
 
+    // Remember the distance we locked on at, and orbit at that radius.
+    if mover.distance <= 0.0 {
+        mover.distance = current_distance.clamp(MIN_ORBIT, MAX_ORBIT);
+    }
+
     // Normalized vec outward from player
     let dir_outward = -(to_enemy / current_distance);
     let tangent = Vec2::new(-dir_outward.y, dir_outward.x);
 
-    let mut orbit_vel = Vec2::ZERO;
-    if keys.pressed(KeyCode::KeyA) {
-        orbit_vel -= tangent * mover.speed_orbit;
-    }
-    if keys.pressed(KeyCode::KeyD) {
-        orbit_vel += tangent * mover.speed_orbit;
-    }
+    let mut side = 0.0;
+    if keys.pressed(KeyCode::KeyA) { side -= 1.0; }
+    if keys.pressed(KeyCode::KeyD) { side += 1.0; }
 
-    // dashing
+    // Held W/S slowly close in or back off.
+    if keys.pressed(KeyCode::KeyW) { mover.distance -= mover.step_amount * dt; }
+    if keys.pressed(KeyCode::KeyS) { mover.distance += mover.step_amount * dt; }
+    mover.distance = mover.distance.clamp(MIN_ORBIT, MAX_ORBIT);
+
+    // Double taps: A/D sidestep around the enemy, W lunges in, S slips back.
     let now = time.elapsed_secs();
-
-    if tracker.check(KeyCode::KeyW, &keys, now) {
-        dash.direction = -dir_outward;
-        dash.timer = Timer::from_seconds(dash.dash_time, TimerMode::Once);
+    if tracker.check(KeyCode::KeyA, &keys, now) {
+        player.dash(-tangent, SIDESTEP_SPEED, true);
+    } else if tracker.check(KeyCode::KeyD, &keys, now) {
+        player.dash(tangent, SIDESTEP_SPEED, true);
+    } else if tracker.check(KeyCode::KeyW, &keys, now) {
+        player.dash(-dir_outward, LUNGE_SPEED, false);
     } else if tracker.check(KeyCode::KeyS, &keys, now) {
-        dash.direction = dir_outward;
-        dash.timer = Timer::from_seconds(dash.dash_time, TimerMode::Once);
+        player.dash(dir_outward, LUNGE_SPEED, false);
+    }
+    if keys.just_pressed(KeyCode::Space) {
+        let dir = if side != 0.0 { tangent * side } else { dir_outward };
+        player.dash(dir, DODGE_SPEED, side != 0.0);
     }
 
-    let mut zoom_vel = Vec2::ZERO;
-    if !dash.timer.is_finished() {
-        dash.timer.tick(time.delta());
-
-        let remaining = 1.0 - dash.timer.fraction();
-        let ease_out = remaining.powi(2);
-
-        zoom_vel = dash.direction * mover.step_amount * ease_out;
+    // A forward/back dash changes the orbit radius to wherever it ends.
+    if player.dashing() && !player.dash_keeps_radius {
+        mover.distance = current_distance.clamp(MIN_ORBIT, MAX_ORBIT);
     }
 
-    velocity.linvel = orbit_vel + zoom_vel;
+    let speed_mult = if matches!(action, PlayerAction::AttackWindup | PlayerAction::AttackActive) { 0.35 } else { 1.0 };
+    let orbit_vel = tangent * side * mover.speed_orbit * speed_mult;
+    // Spring back onto the orbit circle so circling doesn't drift outward.
+    let radial_vel = -dir_outward * (current_distance - mover.distance) * 7.0;
+
+    let target_vel = orbit_vel + radial_vel;
+    let k = 1.0 - (-MOVE_ACCEL * dt).exp();
+    player.velocity = player.velocity.lerp(target_vel, k);
+
+    // Sidesteps follow the curve instead of flying off along a straight line.
+    let mut dash = player.dash_vel;
+    if player.dash_keeps_radius {
+        let along = dash.dot(tangent);
+        dash = tangent * along;
+        player.dash_vel = dash;
+    }
+    velocity.linvel = player.velocity + dash + player.lunge;
 
     // Always face the locked-on enemy (local +Y is forward).
     let target = Quat::from_rotation_arc_2d(Vec2::Y, to_enemy.normalize());
     transform.rotation = transform.rotation.rotate_towards(target, player.turn_speed * dt);
+}
+
+const MIN_ORBIT: f32 = 85.0;
+const MAX_ORBIT: f32 = 420.0;
+
+/// Fading copies of the player left behind while dashing.
+#[derive(Component)]
+pub struct Ghost {
+    timer: Timer,
+}
+
+pub fn spawn_dash_ghosts(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    palette: Res<FxPalette>,
+    player_q: Query<(&Transform, &Player)>,
+    mut since: Local<f32>,
+) {
+    let Ok((tf, player)) = player_q.single() else { return };
+    *since += time.delta_secs();
+    if !player.dashing() || *since < 0.025 {
+        return;
+    }
+    *since = 0.0;
+    commands.spawn((
+        DespawnOnExit(GameState::Playing),
+        Ghost { timer: Timer::from_seconds(0.22, TimerMode::Once) },
+        Mesh2d(meshes.add(Circle::new(player.hitbox_radius))),
+        MeshMaterial2d(materials.add(palette.parry_color().with_alpha(0.45))),
+        Transform::from_xyz(tf.translation.x, tf.translation.y, -0.5),
+    ));
+}
+
+pub fn fade_ghosts(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut q: Query<(Entity, &mut Ghost, &mut Transform, &MeshMaterial2d<ColorMaterial>)>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    for (e, mut g, mut tf, mat) in &mut q {
+        g.timer.tick(time.delta());
+        let k = 1.0 - g.timer.fraction();
+        tf.scale = Vec3::splat(0.6 + 0.4 * k);
+        if let Some(m) = materials.get_mut(&mat.0) {
+            m.color.set_alpha(0.45 * k * k);
+        }
+        if g.timer.is_finished() {
+            commands.entity(e).despawn();
+        }
+    }
 }
 
 pub fn find_closest_enemy(
@@ -972,5 +1165,63 @@ pub fn lock_unlock_closest_enemy(
         player.locked_on = false;
     } else if closest_enemy_query.iter().next().is_some() {
         player.locked_on = true;
+    }
+}
+#[derive(Component)]
+pub struct DeathBanner;
+
+/// At 0 HP: slow-mo, a banner, then back to the menu.
+pub fn player_death(
+    mut commands: Commands,
+    real: Res<Time<Real>>,
+    player_q: Query<(Entity, &Health, &Transform), With<Player>>,
+    banner_q: Query<(), With<DeathBanner>>,
+    mut feel: ResMut<CombatFeel>,
+    mut fx: ResMut<GridFx>,
+    mut timer: Local<Option<f32>>,
+    mut next: ResMut<NextState<GameState>>,
+    mut virtual_time: ResMut<Time<Virtual>>,
+    fonts: Res<crate::fonts::GameFonts>,
+) {
+    // A stale timer from a session that was quit early.
+    if timer.is_some() && banner_q.is_empty() {
+        *timer = None;
+    }
+    if let Some(t) = timer.as_mut() {
+        *t -= real.delta_secs();
+        if *t <= 0.0 {
+            *timer = None;
+            virtual_time.set_relative_speed(1.0);
+            next.set(GameState::Menu);
+        }
+        return;
+    }
+
+    let Ok((entity, health, tf)) = player_q.single() else { return };
+    if health.current > health.min || !banner_q.is_empty() {
+        return;
+    }
+
+    feel.punch(1.0, 0.25);
+    feel.zoom_punch(0.08);
+    fx.flash(tf.translation.truncate(), Vec2::Y, 2.0, 600.0, 3.2);
+    commands.entity(entity).despawn();
+    *timer = Some(2.2);
+
+    if let Ok(text) = bevy_pretty_text::prelude::PrettyParser::bundle("[YOU FELL](shake(0.8), red)") {
+        commands.spawn((
+            DespawnOnExit(GameState::Playing),
+            DeathBanner,
+            text,
+            TextFont::from_font_size(56.0).with_font(fonts.title.clone()),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Percent(42.0),
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            TextLayout::new_with_justify(Justify::Center),
+        ));
     }
 }

@@ -1,14 +1,17 @@
 use bevy::prelude::*;
 
-// Not using these --------------------------
-#[derive(States, Default, Debug, Clone, PartialEq, Eq, Hash)]
-pub enum MyPausedState {
+/// Top-level flow: story intro -> main menu -> the fight.
+#[derive(States, Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GameState {
     #[default]
-    Paused,
-    Running,
+    Story,
+    Menu,
+    Playing,
 }
-#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MyGamplaySet;
 
-// ------------------------------------------
-
+/// Esc during a fight drops back to the menu.
+pub fn back_to_menu(keys: Res<ButtonInput<KeyCode>>, mut next: ResMut<NextState<GameState>>) {
+    if keys.just_pressed(KeyCode::Escape) {
+        next.set(GameState::Menu);
+    }
+}
