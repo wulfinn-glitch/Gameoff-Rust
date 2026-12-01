@@ -51,8 +51,13 @@ Inspired by **Sekiro**: the fight is about **deflecting**, not trading hits.
   swing **melee strings of 2–3 hits** (a red danger zone fills before each).
 - **Perilous attacks** (purple, `!!`) can't be deflected or blocked. **Shift**
   through them (the theme: **SHIFT**).
-- Holding `Q` guards, but drains your guard meter (yellow bar). Empty guard means
-  you take damage.
+- Your **guard meter** (yellow) is your stamina. Shifting and striking spend it,
+  guarding (hold `Q`) and getting hit drain it hard, and **deflecting refills it**.
+  It regenerates quickly once you stop spending. When it's too low to shift it
+  turns orange. Empty means you're **guard-broken**: staggered and open for a
+  second.
+- Prompts (story, HUD, menu, deathblow) switch to controller buttons
+  automatically when a pad is connected.
 
 ## Building
 

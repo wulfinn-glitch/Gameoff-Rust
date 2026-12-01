@@ -7,22 +7,39 @@ use bevy_pretty_text::prelude::*;
 use crate::fonts::GameFonts;
 use crate::states::GameState;
 use crate::audio::{Sfx, SfxQueue};
+use crate::gamepad::{ControlHint, PadActive};
 
 /// Each entry is one page, in `bevy_pretty_text` syntax:
 /// `[text](effect, color)` styles a span, `|0.5|` pauses the typewriter.
+/// `{MOVE}`, `{LOCK}`, `{DEFLECT}`, `{STRIKE}` and `{SHIFT}` are swapped for
+/// keyboard keys or controller buttons when the page is shown.
 const PAGES: &[&str] = &[
     "The grid never stops [shifting](wave, aqua).|0.4|\nThe [Wardens](red, shake(0.25)) came to freeze it.",
     "One small blob [shifted](wave, aqua) with it.|0.3|\nAnd [fought back](yellow).",
-    "[W A S D](bounce, yellow) to move.|0.3|\n[TAB](bounce, yellow) to lock on.",
-    "Tap [Q](bounce, aqua) right before a hit to [DEFLECT](wave, aqua).|0.3|\nDeflects break their [posture](yellow).|0.3|\nBroken? [E](bounce, red) ends them.",
-    "Purple [!!](red, shake(0.4)) can't be deflected.|0.3|\nDouble tap a direction to [SHIFT](bounce, aqua) through it.",
+    "[{MOVE}](bounce, yellow) to move.|0.3|\n[{LOCK}](bounce, yellow) to lock on.",
+    "Tap [{DEFLECT}](bounce, aqua) right before a hit to [DEFLECT](wave, aqua).|0.3|\nDeflects break their [posture](yellow).|0.3|\nBroken? [{STRIKE}](bounce, red) ends them.",
+    "Purple [!!](red, shake(0.4)) can't be deflected.|0.3|\n{SHIFT} to [SHIFT](wave, aqua) through it.|0.3|\nShifting and striking cost [guard](yellow).",
 ];
+
+fn page_text(src: &str, pad: bool) -> String {
+    let shift = if pad {
+        "Press [A](bounce, aqua)"
+    } else {
+        "Double tap a direction"
+    };
+    src.replace("{MOVE}", if pad { "L-STICK" } else { "W A S D" })
+        .replace("{LOCK}", if pad { "R3" } else { "TAB" })
+        .replace("{DEFLECT}", if pad { "LB" } else { "Q" })
+        .replace("{STRIKE}", if pad { "RB" } else { "E" })
+        .replace("{SHIFT}", shift)
+}
 
 const TYPE_SPEED: f32 = 48.0;
 
 #[derive(Resource, Default)]
 pub struct StoryProgress {
     page: usize,
+    started: f32,
 }
 
 #[derive(Component)]
@@ -34,7 +51,7 @@ pub struct StoryText;
 #[derive(Component)]
 pub struct StoryHint;
 
-pub fn enter_story(mut commands: Commands, fonts: Res<GameFonts>) {
+pub fn enter_story(mut commands: Commands, fonts: Res<GameFonts>, pad: Res<PadActive>) {
     commands.insert_resource(StoryProgress::default());
 
     let root = commands
@@ -58,9 +75,10 @@ pub fn enter_story(mut commands: Commands, fonts: Res<GameFonts>) {
     commands.spawn((
         DespawnOnExit(GameState::Story),
         StoryHint,
-        pretty!("[space](breathe, yellow) to continue"),
-        TextFont::from_font_size(16.0),
-        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.6)),
+        Text::new(""),
+        ControlHint::new("SPACE to continue", "A to continue"),
+        TextFont::from_font_size(18.0),
+        TextColor(Color::srgb(1.0, 0.9, 0.4)),
         Visibility::Hidden,
         Node {
             position_type: PositionType::Absolute,
@@ -71,7 +89,8 @@ pub fn enter_story(mut commands: Commands, fonts: Res<GameFonts>) {
     ));
     commands.spawn((
         DespawnOnExit(GameState::Story),
-        Text::new("esc to skip"),
+        Text::new(""),
+        ControlHint::new("ESC to skip", "START to skip"),
         TextFont::from_font_size(12.0),
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.3)),
         Node {
@@ -83,16 +102,19 @@ pub fn enter_story(mut commands: Commands, fonts: Res<GameFonts>) {
         ChildOf(root),
     ));
 
+    // The first page is spawned by `advance_story` after a short beat, so a
+    // controller connected at launch is detected before any prompt shows.
+    let _ = &pad;
     commands.insert_resource(StoryFont(fonts.bold.clone()));
-    spawn_page(&mut commands, root, 0, &fonts.bold);
 }
 
 #[derive(Resource)]
 pub struct StoryFont(Handle<Font>);
 
-fn spawn_page(commands: &mut Commands, root: Entity, page: usize, font: &Handle<Font>) {
+fn spawn_page(commands: &mut Commands, root: Entity, page: usize, font: &Handle<Font>, pad: bool) {
     let Some(src) = PAGES.get(page) else { return };
-    let Ok(text) = PrettyParser::bundle(src) else {
+    let src = page_text(src, pad);
+    let Ok(text) = PrettyParser::bundle(&src) else {
         warn!("Bad story markup on page {page}");
         return;
     };
@@ -118,9 +140,21 @@ pub fn advance_story(
     mut hint_q: Query<&mut Visibility, With<StoryHint>>,
     font: Res<StoryFont>,
     mut sfx: ResMut<SfxQueue>,
+    pad: Res<PadActive>,
+    time: Res<Time>,
 ) {
     if keys.just_pressed(KeyCode::Escape) {
         next.set(GameState::Menu);
+        return;
+    }
+
+    if progress.started < 0.4 {
+        progress.started += time.delta_secs();
+        if progress.started >= 0.4 {
+            if let Ok(root) = root_q.single() {
+                spawn_page(&mut commands, root, 0, &font.0, pad.0);
+            }
+        }
         return;
     }
 
@@ -157,6 +191,6 @@ pub fn advance_story(
     }
 
     if let Ok(root) = root_q.single() {
-        spawn_page(&mut commands, root, progress.page, &font.0);
+        spawn_page(&mut commands, root, progress.page, &font.0, pad.0);
     }
 }

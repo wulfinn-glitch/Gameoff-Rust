@@ -605,7 +605,8 @@ pub fn resolve_enemy_melee(
                 let last = brain.combo_left == 0;
                 let pitch = streak.hit(real.elapsed_secs());
                 eposture.add(if last { 34.0 } else { 24.0 });
-                posture.current = (posture.current + posture.parry_gain).min(posture.max);
+                let gain = posture.parry_gain;
+                posture.gain(gain);
                 knock.0 += -dir * 260.0;
                 player.lunge += dir * 140.0;
                 crate::player::deflect_fx(
@@ -618,12 +619,9 @@ pub fn resolve_enemy_melee(
             }
             PlayerAction::Block if !perilous => {
                 eposture.add(6.0);
-                posture.current -= posture.block_cost * 3;
-                if posture.current <= posture.min {
-                    posture.current = posture.min;
-                    health.current -= MELEE_DAMAGE / 2;
-                    sfx.play(Sfx::Hurt);
-                }
+                // Guarding a heavy swing costs a lot of guard.
+                let cost = posture.block_cost * 3;
+                posture.spend(cost);
                 player.lunge += dir * 420.0;
                 sfx.play_pitched(Sfx::Block, 0.8);
                 feel.punch(0.4, 0.05);
@@ -632,6 +630,7 @@ pub fn resolve_enemy_melee(
             }
             _ => {
                 health.current -= if perilous { MELEE_DAMAGE * 3 / 2 } else { MELEE_DAMAGE };
+                posture.spend(crate::posture::HIT_COST * 2);
                 player.lunge += dir * 700.0;
                 sfx.play(Sfx::Hurt);
                 sfx.play_pitched(Sfx::HitHeavy, 0.7);
@@ -660,6 +659,7 @@ pub fn update_telegraphs(
     mut texts: Query<(&mut TextColor, &mut Text2d)>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     player_q: Query<&Transform, (With<Player>, Without<Enemy>)>,
+    pad: Res<crate::gamepad::PadActive>,
 ) {
     let now = time.elapsed_secs();
     let player_pos = player_q.single().map(|t| t.translation.truncate()).ok();
@@ -755,7 +755,7 @@ pub fn update_telegraphs(
                 0.5 + 0.4 * beat,
                 Some(Color::srgb(1.0, 0.15, 0.2)),
             );
-            bang = Some(("E", 1.0 + 0.15 * beat, Color::srgb(1.0, 0.25, 0.25)));
+            bang = Some((crate::gamepad::key_name(pad.0, "E", "RB"), 1.0 + 0.15 * beat, Color::srgb(1.0, 0.25, 0.25)));
         }
 
         if let Some((label, scale, color)) = bang {

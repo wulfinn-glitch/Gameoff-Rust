@@ -147,6 +147,7 @@ fn main() {
             color_hitboxes,
             resolve_attack_hits,
             player::resolve_bullets,
+            player::player_guard_break,
             flash_attack_swing,
             enemy_death,
             player_death,
@@ -164,6 +165,7 @@ fn main() {
             player_bullet_hits,
             regen_enemy_posture,
             update_posture_bars,
+            player::tint_guard_bar,
             animate_wave_banner,
             update_kill_counter,
             draw_arena,
@@ -247,7 +249,11 @@ fn setup_game(mut commands: Commands,
     // Small controls reminder.
     commands.spawn((
         DespawnOnExit(GameState::Playing),
-        Text::new("WASD move  |  TAB lock  |  Q deflect (hold: guard)  |  E strike  |  double tap / SHIFT: shift"),
+        Text::new(""),
+        gamepad::ControlHint::new(
+            "WASD move  |  TAB lock  |  Q deflect (hold: guard)  |  E strike  |  double tap / SHIFT: shift",
+            "L-STICK move  |  R3 lock  |  LB deflect (hold: guard)  |  RB strike  |  A shift",
+        ),
         TextFont::from_font_size(11.0),
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35)),
         Node {
@@ -259,6 +265,22 @@ fn setup_game(mut commands: Commands,
         },
         TextLayout::new_with_justify(Justify::Center),
     ));
+
+    // Bar labels.
+    for (label, bottom, color) in [("HP", 4.6, Color::srgb(0.35, 0.9, 0.55)), ("GUARD", 2.1, Color::srgb(0.95, 0.8, 0.25))] {
+        commands.spawn((
+            DespawnOnExit(GameState::Playing),
+            Text::new(label),
+            TextFont::from_font_size(13.0),
+            TextColor(color),
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Percent(bottom),
+                left: Val::Percent(2.5),
+                ..default()
+            },
+        ));
+    }
 
     spawn_player(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(0.0, -220.0, 0.0), ui_root);
     spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(0.0, 200.0, 0.0));

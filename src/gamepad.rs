@@ -16,8 +16,45 @@ pub struct GamepadPlugin;
 
 impl Plugin for GamepadPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(PreUpdate, gamepad_to_keys.after(InputSystems));
+        app.init_resource::<PadActive>()
+            .add_systems(PreUpdate, gamepad_to_keys.after(InputSystems))
+            .add_systems(Update, update_control_hints);
     }
+}
+
+/// True while a controller is connected: prompts show pad buttons.
+#[derive(Resource, Default)]
+pub struct PadActive(pub bool);
+
+/// A plain-text prompt with keyboard and controller wording.
+#[derive(Component)]
+pub struct ControlHint {
+    pub keyboard: String,
+    pub pad: String,
+}
+
+impl ControlHint {
+    pub fn new(keyboard: &str, pad: &str) -> Self {
+        Self { keyboard: keyboard.into(), pad: pad.into() }
+    }
+
+    pub fn text(&self, pad: bool) -> &str {
+        if pad { &self.pad } else { &self.keyboard }
+    }
+}
+
+fn update_control_hints(pad: Res<PadActive>, mut q: Query<(&ControlHint, &mut Text)>) {
+    for (hint, mut text) in &mut q {
+        let want = hint.text(pad.0);
+        if text.0 != want {
+            text.0 = want.to_string();
+        }
+    }
+}
+
+/// Button names for prompts, keyboard vs controller.
+pub fn key_name(pad: bool, keyboard: &'static str, controller: &'static str) -> &'static str {
+    if pad { controller } else { keyboard }
 }
 
 const STICK_DEADZONE: f32 = 0.45;
@@ -38,8 +75,13 @@ fn gamepad_to_keys(
     gamepads: Query<&Gamepad>,
     mut keys: ResMut<ButtonInput<KeyCode>>,
     mut held: Local<[bool; 9]>,
+    mut active: ResMut<PadActive>,
 ) {
     let mut want = [false; 9];
+    let any = !gamepads.is_empty();
+    if active.0 != any {
+        active.0 = any;
+    }
 
     for pad in &gamepads {
         let stick = pad.left_stick();

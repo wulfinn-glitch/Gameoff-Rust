@@ -91,7 +91,8 @@ pub fn enter_menu(mut commands: Commands, fonts: Res<GameFonts>) {
     }
 
     commands.spawn((
-        Text::new("W/S to choose   |   ENTER to confirm"),
+        Text::new(""),
+        crate::gamepad::ControlHint::new("W/S to choose   |   ENTER to confirm", "STICK to choose   |   A to confirm"),
         TextFont::from_font_size(12.0),
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.3)),
         Node {

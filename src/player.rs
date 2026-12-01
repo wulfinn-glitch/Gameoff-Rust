@@ -19,7 +19,7 @@ use crate::grid::GridFx;
 use crate::health::Health;
 use crate::uibar::*;
 use crate::helpers::{DoublePressTracker, GROUP_ENEMY, GROUP_HITBOX, GROUP_PLAYER};
-use crate::posture::Posture;
+use crate::posture::{Posture, SHIFT_COST, STRIKE_COST, HIT_COST};
 use crate::slash::{spawn_shockwave, spawn_slash, spawn_slash_attached, spawn_slash_cluster, spawn_sparks, SlashAssets, SlashShape};
 use crate::juice::CombatFeel;
 use crate::fx::FxPalette;
@@ -47,6 +47,13 @@ pub struct Player {
     /// Seconds of invulnerability left (dodge i-frames).
     pub invuln: f32,
     pub dodge_cooldown: f32,
+    /// Guard-broken stagger time left (can't move or act).
+    pub stagger: f32,
+    pub guard_broken: bool,
+    /// Set by movement each frame: enough guard to afford a shift?
+    stamina_ok: bool,
+    /// A shift was attempted without enough guard.
+    denied: bool,
 }
 
 #[derive(Component, Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -142,6 +149,10 @@ impl Default for Player {
             lunge: Vec2::ZERO,
             invuln: 0.0,
             dodge_cooldown: 0.0,
+            stagger: 0.0,
+            guard_broken: false,
+            stamina_ok: true,
+            denied: false,
         }
     }
 }
@@ -262,9 +273,18 @@ pub fn sector_collider(
 
 pub fn start_action(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut PlayerAction, &mut ActionTimer, &mut Combo, &mut Cooldowns)>)
+    mut query: Query<(&mut PlayerAction, &mut ActionTimer, &mut Combo, &mut Cooldowns, &Player)>)
 {
-    for(mut action, mut timer, mut combo, mut cooldowns) in &mut query{
+    for(mut action, mut timer, mut combo, mut cooldowns, player) in &mut query{
+        // Guard broken: no actions until the stagger ends.
+        if player.stagger > 0.0 {
+            if *action != PlayerAction::Neutral {
+                *action = PlayerAction::Neutral;
+                combo.step = 0;
+                combo.queued = false;
+            }
+            continue;
+        }
 
         if *action == PlayerAction::Block {
             if !keys.pressed(KeyCode::KeyQ) {
@@ -395,11 +415,7 @@ pub fn spawn_player(
     spawn_hitbox(commands, player, HitboxKind::Parry, 60.0, 60.0);
 
     let health = Health {current: 100, min: 0, max: 100};
-    let posture = Posture {
-        current: 1000,
-        min: 0,
-        max: 1000,
-        recovery_timer: Timer::from_seconds(duration(PlayerAction::NeutralPostureRecover), TimerMode::Repeating), ..default()};
+    let posture = Posture::default();
 
     // Add health bar
     commands.entity(ui_root).with_children(|mut parent| {
@@ -641,11 +657,11 @@ pub fn spawn_action_effects(
     palette: Res<FxPalette>,
     mut feel: ResMut<CombatFeel>,
     mut seed: Local<u64>,
-    mut player_q: Query<(Entity, &Transform, &PlayerAction, &Combo, &mut Player, &Visual), Changed<PlayerAction>>,
+    mut player_q: Query<(Entity, &Transform, &PlayerAction, &Combo, &mut Player, &Visual, &mut Posture), Changed<PlayerAction>>,
     mut squash_q: Query<&mut Squash>,
     mut sfx: ResMut<SfxQueue>,
 ) {
-    for (player_entity, transform, action, combo, mut player, visual) in &mut player_q {
+    for (player_entity, transform, action, combo, mut player, visual, mut posture) in &mut player_q {
         let mut squash = squash_q.get_mut(visual.0).ok();
         let pos = transform.translation.truncate();
         let facing = transform.local_y().xy().normalize_or_zero();
@@ -656,6 +672,8 @@ pub fn spawn_action_effects(
                 if let Some(sq) = squash.as_mut() { sq.stretch(-0.22); }
             }
             PlayerAction::AttackActive => {
+                // Every swing spends guard: you can't just mash.
+                posture.spend(STRIKE_COST);
                 // Step into the swing.
                 player.lunge = facing * (300.0 + combo.step as f32 * 90.0);
                 if let Some(sq) = squash.as_mut() { sq.stretch(0.45 + combo.step as f32 * 0.12); }
@@ -724,6 +742,10 @@ impl Player {
         if self.dodge_cooldown > 0.0 || dir.length_squared() < 1e-6 {
             return false;
         }
+        if !self.stamina_ok {
+            self.denied = true;
+            return false;
+        }
         self.dash_vel = dir.normalize() * speed;
         self.dash_time = DASH_TIME;
         self.dash_keeps_radius = keep_radius;
@@ -741,6 +763,7 @@ impl Player {
         self.lunge *= (-12.0 * dt).exp();
         self.invuln = (self.invuln - dt).max(0.0);
         self.dodge_cooldown = (self.dodge_cooldown - dt).max(0.0);
+        self.stagger = (self.stagger - dt).max(0.0);
     }
 
     pub fn dashing(&self) -> bool {
@@ -750,18 +773,19 @@ impl Player {
 
 pub fn normal_movement(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &mut PlayerAction)>,
+    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &mut PlayerAction, &mut Posture)>,
     time: Res<Time>,
     mut tracker: ResMut<DoublePressTracker>,
     mut sfx: ResMut<SfxQueue>,
 ){
     let dt = time.delta_secs();
-    let Ok((mut transform, mut velocity, mut player, mut mover, mut action)) = query.single_mut() else { return; };
+    let Ok((mut transform, mut velocity, mut player, mut mover, mut action, mut posture)) = query.single_mut() else { return; };
 
     // Return if locked on
     if player.locked_on {return;}
     mover.distance = 0.0;
     player.tick_dash(dt);
+    if staggered(&mut player, &mut velocity, &posture) { return; }
 
     let desired = input_dir(&keys);
 
@@ -781,6 +805,12 @@ pub fn normal_movement(
     }
     if shifted {
         on_shift(&mut action, &mut sfx);
+        posture.spend(SHIFT_COST);
+    }
+    if player.denied {
+        player.denied = false;
+        posture.deny();
+        sfx.play_pitched(Sfx::Blip, 0.45);
     }
 
     // Slower while swinging so attacks feel planted.
@@ -805,6 +835,18 @@ pub fn normal_movement(
     }
 }
 
+/// Guard-broken: frozen in place (knockback still applies). Also refreshes
+/// whether a shift is affordable this frame. Returns true while staggered.
+fn staggered(player: &mut Player, velocity: &mut Velocity, posture: &Posture) -> bool {
+    player.stamina_ok = posture.can_afford(SHIFT_COST);
+    if player.stagger > 0.0 {
+        player.velocity = Vec2::ZERO;
+        velocity.linvel = player.lunge + player.dash_vel;
+        return true;
+    }
+    false
+}
+
 /// A shift cancels recovery frames so it always feels responsive.
 fn on_shift(action: &mut PlayerAction, sfx: &mut SfxQueue) {
     sfx.play(Sfx::Shift);
@@ -818,7 +860,7 @@ fn on_shift(action: &mut PlayerAction, sfx: &mut SfxQueue) {
 
 pub fn orbital_movement(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &mut PlayerAction), Without<Closest>>,
+    mut query: Query<(&mut Transform, &mut Velocity, &mut Player, &mut OrbitalMover, &mut PlayerAction, &mut Posture), Without<Closest>>,
     closest_enemy_query: Query<&Transform, With<Closest>>,
     time: Res<Time>,
     mut tracker: ResMut<DoublePressTracker>,
@@ -827,11 +869,12 @@ pub fn orbital_movement(
     let dt = time.delta_secs();
     let Some(target_enemy) = closest_enemy_query.iter().next() else { return; };
 
-    let Ok((mut transform, mut velocity, mut player, mut mover, mut action)) = query.single_mut() else { return; };
+    let Ok((mut transform, mut velocity, mut player, mut mover, mut action, mut posture)) = query.single_mut() else { return; };
 
     // Return if not locked on
     if !player.locked_on {return;}
     player.tick_dash(dt);
+    if staggered(&mut player, &mut velocity, &posture) { return; }
 
     // Set target to closest enemy
     mover.target = target_enemy.translation.truncate();
@@ -882,6 +925,12 @@ pub fn orbital_movement(
     }
     if shifted {
         on_shift(&mut action, &mut sfx);
+        posture.spend(SHIFT_COST);
+    }
+    if player.denied {
+        player.denied = false;
+        posture.deny();
+        sfx.play_pitched(Sfx::Blip, 0.45);
     }
 
     // The orbit radius is only held while you're actively circling (or
@@ -1207,7 +1256,8 @@ pub fn resolve_bullets(
         if *action == PlayerAction::ParryActive && d <= 64.0 {
             // DEFLECT: send it home at the nearest Warden.
             let pitch = streak.hit(real.elapsed_secs());
-            posture.current = (posture.current + posture.parry_gain).min(posture.max);
+            let gain = posture.parry_gain;
+            posture.gain(gain);
             let contact = ppos + toward_threat * 26.0;
             deflect_fx(&mut commands, &mut meshes, &mut materials, &assets, &palette, &mut feel, &mut fx, &mut sfx, pitch, contact, toward_threat, false);
             let nearest = enemy_pos_q
@@ -1234,12 +1284,8 @@ pub fn resolve_bullets(
         commands.entity(be).despawn();
         if *action == PlayerAction::Block {
             sfx.play(Sfx::Block);
-            posture.current -= posture.block_cost;
-            if posture.current <= posture.min {
-                posture.current = posture.min;
-                health.current -= bullet.damage;
-                sfx.play(Sfx::Hurt);
-            }
+            let cost = posture.block_cost;
+            posture.spend(cost);
             feel.punch(0.25, 0.03);
             feel.kick(incoming, 160.0);
             let mut pop = SlashShape::parry_pop();
@@ -1249,6 +1295,7 @@ pub fn resolve_bullets(
         }
 
         health.current -= bullet.damage;
+        posture.spend(HIT_COST);
         sfx.play(Sfx::Hurt);
         fx.flash(bpos, incoming, 0.8, 380.0, 0.5);
         feel.punch(0.5, 0.06);
@@ -1261,5 +1308,62 @@ pub fn resolve_bullets(
             timer: Timer::from_seconds(0.18, TimerMode::Once),
             base: PLAYER_COLOR,
         });
+    }
+}
+
+
+/// Empty guard = guard broken: a heavy stagger that leaves you open.
+pub fn player_guard_break(
+    mut commands: Commands,
+    mut q: Query<(&Transform, &mut Player, &mut Posture, &Visual)>,
+    mut squash_q: Query<&mut Squash>,
+    mut sfx: ResMut<SfxQueue>,
+    mut feel: ResMut<CombatFeel>,
+    mut fx: ResMut<GridFx>,
+) {
+    let Ok((tf, mut player, mut posture, visual)) = q.single_mut() else { return };
+    if player.guard_broken {
+        if player.stagger <= 0.0 {
+            player.guard_broken = false;
+            posture.current = posture.max * 35 / 100;
+        }
+        return;
+    }
+    if posture.current > posture.min {
+        return;
+    }
+    player.guard_broken = true;
+    player.stagger = 1.0;
+    sfx.play_pitched(Sfx::PostureBreak, 1.5);
+    feel.punch(0.6, 0.12);
+    feel.zoom_punch(0.05);
+    fx.flash(tf.translation.truncate(), Vec2::Y, 1.4, 500.0, 3.2);
+    if let Ok(mut sq) = squash_q.get_mut(visual.0) {
+        sq.pop(-0.6);
+        sq.poke_world(Vec2::Y, 1.5);
+    }
+    commands.entity(visual.0).insert(HitFlash {
+        timer: Timer::from_seconds(0.35, TimerMode::Once),
+        base: PLAYER_COLOR,
+    });
+}
+
+/// Guard bar colour: yellow when healthy, orange when too low to shift,
+/// red flash when an action was denied or the guard is broken.
+pub fn tint_guard_bar(
+    time: Res<Time>,
+    posture_q: Query<(&Posture, &Player)>,
+    mut fills: Query<(&crate::uibar::UIBarFill<Posture>, &mut BackgroundColor)>,
+) {
+    let blink = (time.elapsed_secs() * 18.0).sin() > 0.0;
+    for (fill, mut bg) in &mut fills {
+        let Ok((p, player)) = posture_q.get(fill.target) else { continue };
+        bg.0 = if player.guard_broken || p.denied > 0.0 {
+            if blink { Color::srgb(1.0, 0.25, 0.2) } else { Color::WHITE }
+        } else if !p.can_afford(SHIFT_COST) {
+            Color::srgb(1.0, 0.55, 0.15)
+        } else {
+            Color::srgb(0.95, 0.80, 0.25)
+        };
     }
 }
