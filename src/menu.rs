@@ -54,7 +54,7 @@ pub fn enter_menu(mut commands: Commands, fonts: Res<GameFonts>) {
         ));
     }
     commands.spawn((
-        Text::new("PARRY THE GRID"),
+        Text::new("SHIFT  |  STRIKE  |  PARRY"),
         TextFont::from_font_size(16.0),
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.45)),
         Node {

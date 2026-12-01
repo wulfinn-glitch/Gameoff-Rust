@@ -930,7 +930,8 @@ pub fn normal_movement(
             player.dash(dir, DODGE_SPEED, false);
         }
     }
-    if keys.just_pressed(KeyCode::Space) {
+    // SHIFT (or Space) shifts in the held direction: same move as a double tap.
+    if keys.any_just_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight, KeyCode::Space]) {
         let fallback = -transform.local_y().xy();
         let dir = if desired.length_squared() > 0.0 { desired } else { fallback };
         player.dash(dir, DODGE_SPEED, false);
@@ -1010,7 +1011,8 @@ pub fn orbital_movement(
     } else if tracker.check(KeyCode::KeyS, &keys, now) {
         player.dash(dir_outward, LUNGE_SPEED, false);
     }
-    if keys.just_pressed(KeyCode::Space) {
+    // SHIFT (or Space) shifts in the held direction: same move as a double tap.
+    if keys.any_just_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight, KeyCode::Space]) {
         let dir = if side != 0.0 { tangent * side } else { dir_outward };
         player.dash(dir, DODGE_SPEED, side != 0.0);
     }

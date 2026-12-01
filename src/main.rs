@@ -217,7 +217,7 @@ fn setup_game(mut commands: Commands,
     // Small controls reminder.
     commands.spawn((
         DespawnOnExit(GameState::Playing),
-        Text::new("WASD move  |  TAB lock  |  E attack  |  Q parry  |  SPACE dodge"),
+        Text::new("WASD move  |  TAB lock  |  double tap / SHIFT: shift  |  E attack  |  Q parry"),
         TextFont::from_font_size(11.0),
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35)),
         Node {

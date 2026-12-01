@@ -1,9 +1,10 @@
 # Blob Combat
 
 A small top-down **parry-and-slash duel** built in **Rust** with **Bevy 0.18** for
-**GitHub Game Off**.
+**GitHub Game Off** (theme: **SHIFT**).
 
-You are a lone blob on a glowing grid. The Wardens fire. You lock on, circle them,
+The grid never stops shifting, and the Wardens have come to freeze it. You are a
+lone blob who shifts with it. You lock on, **shift** around them,
 slip their shots, and either cut them down or **parry their bullets straight back
 at them**.
 
@@ -18,13 +19,15 @@ at them**.
 | --- | --- |
 | `W A S D` | Move |
 | `TAB` | Lock on to the nearest Warden |
+| **Double tap a direction** (or `SHIFT`) | **Shift**: a quick invulnerable dash |
 | `E` | Attack (keep tapping for a 3-hit combo) |
-| `SPACE` | Dodge (you're invulnerable for a moment) |
 | `Q` | Parry: tap right as a bullet hits to send it back |
 
-**Advanced:** hold `Q` to block (drains posture). While locked on, double-tap
-`A`/`D` to sidestep and double-tap `W`/`S` to lunge or back-step. `ESC` returns to
-the menu.
+**Shifting** is the core of the game and the jam theme (**SHIFT**). While locked on,
+double-tapping `A`/`D` shifts *around* the Warden and stays on your circle, and
+double-tapping `W`/`S` shifts in or out. `SPACE` works the same as `SHIFT`.
+
+**Advanced:** hold `Q` to block (drains posture). `ESC` returns to the menu.
 
 Debug keys: `F1` debug view (hitboxes, ranges, FPS), `F2` effects palette editor,
 `F` (debug only) force every enemy to fire.
