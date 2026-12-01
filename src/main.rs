@@ -16,6 +16,7 @@ pub mod story;
 pub mod menu;
 pub mod fonts;
 pub mod audio;
+pub mod jelly;
 
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 use bevy::prelude::*;
@@ -104,7 +105,7 @@ fn main() {
         .add_systems(Update, (apply_hitstop, apply_camera_shake))
         .add_systems(Update, (advance_hue, apply_background, toggle_fx_menu))
         .add_systems(EguiPrimaryContextPass, fx_debug_menu)
-        .add_systems(Update, (animate_slashes, animate_shockwaves, animate_sparks, animate_squash, animate_hit_flash, fade_ghosts))
+        .add_systems(Update, (animate_slashes, animate_shockwaves, animate_sparks, animate_squash, animate_hit_flash, fade_ghosts, jelly::animate_jelly, animate_goo, pulse_bullets))
         .add_systems(Update, (move_bullets, despawn_expired_bullets))
         .add_systems(PostUpdate, audio::play_sfx)
 
@@ -155,7 +156,14 @@ fn main() {
             update_lock_reticle.after(lock_unlock_closest_enemy),
             tint_reticle,
             move_to_preferred_dist,
-            enemy_shooting,
+            enemy_brain,
+            update_telegraphs.after(enemy_brain),
+            resolve_enemy_melee.after(enemy_brain),
+            player_bullet_hits,
+            animate_wave_banner,
+            update_kill_counter,
+            draw_arena,
+            confine_player.after(normal_movement).after(orbital_movement),
             shoot_player,
             update_enemy_health_bars,
             respawn_waves,
@@ -197,9 +205,24 @@ fn simulate_posture_damage(
 fn setup_game(mut commands: Commands,
                 mut meshes: ResMut<Assets<Mesh>>,
                 mut materials: ResMut<Assets<ColorMaterial>>,
-                mut waves: ResMut<Waves>)
+                mut waves: ResMut<Waves>,
+                fonts: Res<fonts::GameFonts>)
 {
-    *waves = Waves::default();
+    *waves = Waves { wave: 1, ..default() };
+    spawn_wave_banner(&mut commands, &fonts, 1);
+    commands.spawn((
+        DespawnOnExit(GameState::Playing),
+        KillCounter,
+        Text::new("WAVE 1   KILLS 0"),
+        TextFont::from_font_size(16.0),
+        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.7)),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(30.0),
+            right: Val::Px(16.0),
+            ..default()
+        },
+    ));
 
     // Root UI container for the player's bars.
     let ui_root = commands

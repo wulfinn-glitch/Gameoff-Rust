@@ -7,7 +7,7 @@ use crate::fonts::GameFonts;
 use crate::states::GameState;
 use crate::audio::{Sfx, SfxQueue};
 
-pub const GAME_TITLE: &str = "BLOB COMBAT";
+pub const GAME_TITLE: &str = "SHIFTLING";
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 pub enum MenuButton {

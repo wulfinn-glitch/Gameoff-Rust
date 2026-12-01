@@ -1,4 +1,4 @@
-# Blob Combat
+# Shiftling
 
 A small top-down **parry-and-slash duel** built in **Rust** with **Bevy 0.18** for
 **GitHub Game Off** (theme: **SHIFT**).
@@ -37,8 +37,13 @@ Debug keys: `F1` debug view (hitboxes, ranges, FPS), `F2` effects palette editor
 ## How it plays
 
 - **Health** (green) and **Posture** (yellow) bars sit at the bottom of the screen.
-- Wardens keep their distance and **telegraph every shot**: they swell and flash yellow
-  just before firing. Every third volley is a quick 3-shot burst.
+- Wardens keep their distance and **telegraph every shot** with an aim laser and a
+  closing ring. The laser **locks** just before firing, so shift off the line.
+  Every third volley is a quick 3-shot fan.
+- Get too close and a Warden winds up a **melee slash**: a red danger zone fills in
+  and a `!` pops up. Shift out of it, or **parry it to stun them** (stunned Wardens
+  take bonus damage).
+- **Parried bullets fly back at the nearest Warden** and hit hard.
 - **Perfect parry** freezes time for a beat, fires a shockwave, and sends the bullet
   back at high speed.
 - The **third hit** of a combo is a heavy finisher with extra knockback, hitstop and
@@ -88,7 +93,7 @@ trunk build --release   # output in dist/
 | `src/story.rs` | Typewriter story intro that also teaches the controls |
 | `src/menu.rs` | Play / Quit menu |
 | `src/player.rs` | Player state machine (parry/block/attack windup/active/recover), combo + input buffer, lock-on orbit, dodge/sidestep/lunge, hit resolution |
-| `src/enemy.rs` | Wardens: spacing AI, facing, telegraphed shooting, knockback, health bars, death + waves |
+| `src/enemy.rs` | Wardens: spacing AI, shot/melee brain, telegraphs, bullets, parried-bullet hits, health bars, death, waves, HUD |
 | `src/bullet.rs` | Bullets and lifetimes |
 | `src/health.rs`, `src/posture.rs`, `src/uibar.rs` | Stats and a generic animated stat-bar UI |
 | `src/juice.rs` | Hitstop, camera trauma shake, directional kick, zoom punch, squash & stretch |
@@ -98,6 +103,7 @@ trunk build --release   # output in dist/
 | `src/lockon_ui.rs` | Animated lock-on reticle |
 | `src/fonts.rs` | Embedded fonts |
 | `src/audio.rs` | Embedded 8-bit SFX and a play queue |
+| `src/jelly.rs` | Soft-body blob outlines (visual only; colliders stay round) |
 
 ---
 
@@ -142,7 +148,10 @@ flashes, and a lock-on reticle.
   `SPACE` dodge with i-frames, and dash afterimages.
 - Attack lunge, squash & stretch, directional camera kick, zoom punches, heavier
   finisher, smooth-noise shake.
-- Custom fonts.
+- Custom fonts, 8-bit SFX, SHIFT theme (Shift key, story).
+- Renamed to **Shiftling**. Soft jelly bodies with eyes, glowing bullets with
+  trails, Warden melee attacks, aim-laser and danger-zone telegraphs, parries that
+  stun, wave banner and kill counter, arena border.
 
 ---
 

@@ -110,6 +110,8 @@ pub fn apply_camera_shake(
 pub struct Squash {
     pub offset: Vec2,
     pub vel: Vec2,
+    /// World-space impact queued for the jelly outline (direction * strength).
+    pub poke: Vec2,
 }
 
 impl Squash {
@@ -121,6 +123,12 @@ impl Squash {
     /// Uniform pop (e.g. a hit landing on you).
     pub fn pop(&mut self, amount: f32) {
         self.vel += Vec2::splat(amount) * 18.0;
+    }
+
+    /// Dent the jelly outline from world direction `from_dir` (pointing at
+    /// the side that gets hit).
+    pub fn poke_world(&mut self, from_dir: Vec2, amount: f32) {
+        self.poke += from_dir.normalize_or_zero() * amount;
     }
 }
 

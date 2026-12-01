@@ -1,8 +1,9 @@
-use bevy::asset::Assets;
+use bevy::asset::{Assets, RenderAssetUsages};
 use bevy::color::Color;
 use bevy::math::Vec2;
-use bevy::mesh::{Mesh, Mesh2d};
+use bevy::mesh::{Indices, Mesh, Mesh2d, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
+use bevy::sprite_render::AlphaMode2d;
 use bevy_rapier2d::dynamics::{Ccd, GravityScale, LockedAxes, RigidBody, Velocity};
 use bevy_rapier2d::geometry::Collider;
 use bevy_rapier2d::prelude::{CollisionGroups, Group, Sensor};
@@ -11,12 +12,15 @@ use crate::config::DebugMode;
 use crate::grid::GridFx;
 use crate::health::Health;
 use crate::helpers::GROUP_ENEMY;
+use crate::jelly::JellyBody;
 use crate::juice::{CombatFeel, Squash};
-use crate::player::Player;
+use crate::player::{Player, PlayerAction};
+use crate::posture::Posture;
 use crate::fx::FxPalette;
-use crate::slash::{spawn_shockwave, spawn_slash_cluster, SlashAssets, SlashShape};
+use crate::slash::{spawn_shockwave, spawn_slash_attached, spawn_sparks, SlashAssets, SlashShape};
 use crate::states::GameState;
 use crate::audio::{Sfx, SfxQueue};
+use crate::fonts::GameFonts;
 
 #[derive(Component)]
 pub struct Enemy{
@@ -40,13 +44,32 @@ pub struct Closest;
 pub struct Visual(pub Entity);
 
 /// Base body colour of an enemy.
-pub const ENEMY_COLOR: Color = Color::srgb(1.0, 0.42, 0.42);
+pub const ENEMY_COLOR: Color = Color::srgb(1.0, 0.45, 0.5);
 /// Colour an enemy glows right before it fires.
-const TELEGRAPH_COLOR: Color = Color::srgb(1.0, 0.9, 0.35);
-const BULLET_COLOR: Color = Color::srgb(1.0, 0.35, 0.3);
+const SHOT_TELL_COLOR: Color = Color::srgb(1.0, 0.88, 0.35);
+/// Colour an enemy glows before a melee swing.
+const MELEE_TELL_COLOR: Color = Color::srgb(1.0, 0.15, 0.2);
+const STUN_COLOR: Color = Color::srgb(0.6, 0.6, 0.75);
+const BULLET_COLOR: Color = Color::srgb(1.0, 0.32, 0.35);
 
 /// Arena half-size; enemies stay inside it.
 pub const ARENA_HALF: f32 = 360.0;
+/// Player bound (a little bigger: the visible area is ±400).
+pub const PLAYER_BOUND: f32 = 378.0;
+
+const SHOT_CHARGE: f32 = 0.65;
+/// Fraction of the charge after which the aim stops tracking you.
+const AIM_LOCK: f32 = 0.7;
+const MELEE_WINDUP: f32 = 0.6;
+const MELEE_TRACK: f32 = 0.55;
+const MELEE_STRIKE: f32 = 0.14;
+const MELEE_RECOVER: f32 = 0.45;
+const MELEE_RANGE: f32 = 125.0;
+const MELEE_HALF_ANGLE: f32 = 0.9;
+const MELEE_TRIGGER_DIST: f32 = 175.0;
+const MELEE_LUNGE: f32 = 620.0;
+const MELEE_DAMAGE: i32 = 20;
+const STUN_TIME: f32 = 1.3;
 
 /// Brief white flash applied when an attack lands.
 #[derive(Component)]
@@ -59,30 +82,61 @@ pub struct HitFlash {
 #[derive(Component, Default)]
 pub struct Knockback(pub Vec2);
 
-/// Fires at the player on its own, with a readable wind-up.
-#[derive(Component)]
-pub struct Shooter {
-    pub cooldown: Timer,
-    pub telegraph: f32,
-    /// Seconds left in the current telegraph (0 = not charging).
-    pub charging: f32,
-    /// Shots left in the current burst and time until the next one.
-    pub burst_left: u8,
-    pub burst_gap: f32,
-    pub volleys: u32,
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Idle,
+    Charging { t: f32 },
+    Bursting { left: u8, gap: f32 },
+    MeleeWindup { t: f32 },
+    MeleeStrike { t: f32, hit_done: bool },
+    MeleeRecover { t: f32 },
+    Stunned { t: f32 },
 }
 
-impl Default for Shooter {
+/// What the enemy is doing and when it may do it again.
+#[derive(Component)]
+pub struct Brain {
+    pub mode: Mode,
+    pub shot_cd: f32,
+    pub melee_cd: f32,
+    pub volleys: u32,
+    /// Direction of the current shot / swing.
+    pub aim: Vec2,
+}
+
+impl Default for Brain {
     fn default() -> Self {
-        Self {
-            cooldown: Timer::from_seconds(1.6, TimerMode::Once),
-            telegraph: 0.45,
-            charging: 0.0,
-            burst_left: 0,
-            burst_gap: 0.0,
-            volleys: 0,
+        Self { mode: Mode::Idle, shot_cd: 1.4, melee_cd: 1.0, volleys: 0, aim: -Vec2::Y }
+    }
+}
+
+impl Brain {
+    /// Hit hard enough to cancel whatever it was winding up.
+    pub fn interrupt(&mut self) {
+        if matches!(self.mode, Mode::Charging { .. } | Mode::MeleeWindup { .. } | Mode::Bursting { .. }) {
+            self.mode = Mode::MeleeRecover { t: MELEE_RECOVER };
         }
     }
+
+    pub fn stun(&mut self) {
+        self.mode = Mode::Stunned { t: STUN_TIME };
+    }
+
+    pub fn stunned(&self) -> bool {
+        matches!(self.mode, Mode::Stunned { .. })
+    }
+}
+
+/// The telegraph shapes that belong to one enemy.
+#[derive(Component)]
+pub struct Telegraphs {
+    aim: Entity,
+    ring: Entity,
+    zone: Entity,
+    zone_fill: Entity,
+    bang: Entity,
+    eye: Entity,
 }
 
 #[derive(Component)]
@@ -94,6 +148,7 @@ pub struct EnemyHealthBar {
 #[derive(Resource, Default)]
 pub struct Waves {
     pub kills: u32,
+    pub wave: u32,
     pub respawn: Option<Timer>,
 }
 
@@ -127,7 +182,7 @@ impl Default for Enemy{
     fn default() -> Self{
         Self{
             velocity: Vec2::default(),
-            hitbox_radius: 34.0,
+            hitbox_radius: 32.0,
             player_detect_dist: 700.0,
             move_speed: 110.0,
             turn_speed: 8.0,
@@ -141,16 +196,31 @@ impl Default for Enemy{
 pub fn move_to_preferred_dist(
     time: Res<Time>,
     player_query: Query<&Transform, With<Player>>,
-    mut enemy_query: Query<(&Transform, &mut Enemy, &mut Velocity, &mut Knockback)>
+    mut enemy_query: Query<(&Transform, &mut Enemy, &mut Velocity, &mut Knockback, &Brain)>
 ){
     let Ok(player_transform) = player_query.single() else { return; };
     let dt = time.delta_secs();
 
-    for (enemy_transform, mut enemy, mut vel, mut knock) in enemy_query.iter_mut() {
+    for (enemy_transform, mut enemy, mut vel, mut knock, brain) in enemy_query.iter_mut() {
         let pos = enemy_transform.translation.truncate();
         let away = pos - player_transform.translation.truncate();
         let dist = away.length();
         let direction = away.normalize_or_zero();
+
+        knock.0 *= (-9.0 * dt).exp();
+
+        // Melee lunge overrides steering entirely.
+        if let Mode::MeleeStrike { t, .. } = brain.mode {
+            let k = (t / MELEE_STRIKE).clamp(0.0, 1.0);
+            vel.linvel = brain.aim * MELEE_LUNGE * (0.4 + 0.6 * k) + knock.0;
+            continue;
+        }
+
+        let speed_mult = match brain.mode {
+            Mode::Idle => 1.0,
+            Mode::Charging { .. } | Mode::Bursting { .. } => 0.25,
+            _ => 0.0,
+        };
 
         // Each enemy strafes in its own direction around the player.
         let tangent = Vec2::new(-direction.y, direction.x) * enemy.strafe;
@@ -163,6 +233,9 @@ pub fn move_to_preferred_dist(
             steer = tangent * 0.8 + direction * (0.25 + 0.5 * t);
         } else if dist > enemy.preferred_player_range.y && dist <= enemy.player_detect_dist {
             steer = -direction;
+        } else {
+            // In the comfort band: drift sideways so it never stands still.
+            steer = tangent * 0.45;
         }
 
         // Soft walls: the closer to the edge, the harder it steers back to the
@@ -182,128 +255,506 @@ pub fn move_to_preferred_dist(
             steer -= direction * steer.dot(direction) * 0.8;
         }
 
-        let desired = steer.clamp_length_max(1.0) * enemy.move_speed;
+        let desired = steer.clamp_length_max(1.0) * enemy.move_speed * speed_mult;
 
         // Ease into the desired velocity instead of snapping.
         let base = vel.linvel - knock.0;
-        let eased = base.lerp(desired, 1.0 - (-6.0 * dt).exp());
-        knock.0 *= (-9.0 * dt).exp();
+        let eased = base.lerp(desired, 1.0 - (-8.0 * dt).exp());
         vel.linvel = eased + knock.0;
     }
 }
 
-/// Wind up (glow + swell), then fire. Every third volley is a 3-shot burst.
-pub fn enemy_shooting(
+/// Decide, telegraph and execute: aimed shots (with a laser tell) and a melee
+/// swing (with a red danger zone) when the player gets close.
+pub fn enemy_brain(
     time: Res<Time>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
-    mut enemy_q: Query<(&Transform, &Enemy, &mut Shooter, &Visual)>,
+    mut enemy_q: Query<(Entity, &mut Transform, &Enemy, &mut Brain, &Visual)>,
     mut visual_q: Query<(&MeshMaterial2d<ColorMaterial>, &mut Squash), Without<HitFlash>>,
-    player_q: Query<&Transform, With<Player>>,
+    player_q: Query<&Transform, (With<Player>, Without<Enemy>)>,
+    assets: Res<SlashAssets>,
     mut sfx: ResMut<SfxQueue>,
+    mut feel: ResMut<CombatFeel>,
 ) {
-    let Ok(player) = player_q.single() else { return; };
     let dt = time.delta_secs();
-    let player_pos = player.translation.truncate();
+    let player_pos = player_q.single().map(|t| t.translation.truncate()).ok();
 
-    for (transform, enemy, mut shooter, visual) in &mut enemy_q {
-        let pos = transform.translation.truncate();
-        let in_range = pos.distance(player_pos) <= enemy.player_detect_dist;
+    for (entity, mut tf, enemy, mut brain, visual) in &mut enemy_q {
+        let pos = tf.translation.truncate();
+        let to_player = player_pos.map(|p| p - pos).unwrap_or(Vec2::ZERO);
+        let dist = to_player.length();
+        let dir_to_player = to_player.normalize_or(brain.aim);
 
-        // Burst follow-up shots.
-        if shooter.burst_left > 0 {
-            shooter.burst_gap -= dt;
-            if shooter.burst_gap <= 0.0 {
-                shooter.burst_left -= 1;
-                shooter.burst_gap = 0.13;
-                fire(&mut commands, &mut meshes, &mut materials, pos, player_pos);
-                sfx.play_pitched(Sfx::Shoot, 1.15);
-                if let Ok((_, mut squash)) = visual_q.get_mut(visual.0) {
-                    squash.stretch(-0.25);
+        brain.shot_cd -= dt;
+        brain.melee_cd -= dt;
+
+        // Body tint driven by mode (skipped while a hit flash is playing).
+        let mut tint = ENEMY_COLOR;
+        let mut swell = 0.0;
+
+        brain.mode = match brain.mode {
+            Mode::Idle => {
+                if player_pos.is_none() {
+                    Mode::Idle
+                } else if dist < MELEE_TRIGGER_DIST && brain.melee_cd <= 0.0 {
+                    brain.aim = dir_to_player;
+                    sfx.play_pitched(Sfx::Charge, 0.6);
+                    Mode::MeleeWindup { t: 0.0 }
+                } else if dist <= enemy.player_detect_dist && brain.shot_cd <= 0.0 {
+                    brain.aim = dir_to_player;
+                    sfx.play(Sfx::Charge);
+                    Mode::Charging { t: 0.0 }
+                } else {
+                    Mode::Idle
                 }
             }
-            continue;
-        }
-
-        if shooter.charging > 0.0 {
-            shooter.charging -= dt;
-            let k = 1.0 - (shooter.charging / shooter.telegraph).clamp(0.0, 1.0);
-            if let Ok((mat, _)) = visual_q.get(visual.0) {
-                if let Some(m) = materials.get_mut(&mat.0) {
-                    // Flicker faster as the shot gets closer.
-                    let flicker = 0.5 + 0.5 * (k * k * 40.0).sin();
-                    m.color = ENEMY_COLOR.mix(&TELEGRAPH_COLOR, k * (0.6 + 0.4 * flicker));
+            Mode::Charging { t } => {
+                let t = t + dt;
+                let k = t / SHOT_CHARGE;
+                if k < AIM_LOCK {
+                    brain.aim = dir_to_player;
                 }
-            }
-            if let Ok((_, mut squash)) = visual_q.get_mut(visual.0) {
-                squash.offset = Vec2::splat(0.18 * k);
-            }
-
-            if shooter.charging <= 0.0 {
-                if let Ok((mat, mut squash)) = visual_q.get_mut(visual.0) {
-                    if let Some(m) = materials.get_mut(&mat.0) {
-                        m.color = ENEMY_COLOR;
+                let flicker = 0.5 + 0.5 * (k * k * 60.0).sin();
+                tint = ENEMY_COLOR.mix(&SHOT_TELL_COLOR, k * (0.6 + 0.4 * flicker));
+                swell = 0.16 * k;
+                if t >= SHOT_CHARGE {
+                    fire(&mut commands, &mut meshes, &mut materials, pos, brain.aim, false);
+                    sfx.play(Sfx::Shoot);
+                    feel.punch(0.06, 0.0);
+                    if let Ok((_, mut sq)) = visual_q.get_mut(visual.0) {
+                        sq.stretch(-0.35);
+                        sq.poke_world(brain.aim, 0.8);
                     }
-                    squash.stretch(-0.35);
-                }
-                fire(&mut commands, &mut meshes, &mut materials, pos, player_pos);
-                sfx.play(Sfx::Shoot);
-                shooter.volleys += 1;
-                if shooter.volleys % 3 == 0 {
-                    shooter.burst_left = 2;
-                    shooter.burst_gap = 0.13;
+                    brain.volleys += 1;
+                    brain.shot_cd = 1.3 + 0.4 * ((time.elapsed_secs() * 7.3).sin() + 1.0) * 0.5;
+                    if brain.volleys % 3 == 0 {
+                        Mode::Bursting { left: 2, gap: 0.12 }
+                    } else {
+                        Mode::Idle
+                    }
+                } else {
+                    Mode::Charging { t }
                 }
             }
-            continue;
+            Mode::Bursting { left, gap } => {
+                let gap = gap - dt;
+                if gap <= 0.0 {
+                    // Fan the follow-ups slightly so you have to really move.
+                    let spread = if left == 2 { 0.14 } else { -0.14 };
+                    let dir = Vec2::from_angle(spread).rotate(brain.aim);
+                    fire(&mut commands, &mut meshes, &mut materials, pos, dir, false);
+                    sfx.play_pitched(Sfx::Shoot, 1.15);
+                    if let Ok((_, mut sq)) = visual_q.get_mut(visual.0) {
+                        sq.stretch(-0.25);
+                    }
+                    if left <= 1 { Mode::Idle } else { Mode::Bursting { left: left - 1, gap: 0.12 } }
+                } else {
+                    Mode::Bursting { left, gap }
+                }
+            }
+            Mode::MeleeWindup { t } => {
+                let t = t + dt;
+                let k = t / MELEE_WINDUP;
+                if k < MELEE_TRACK {
+                    brain.aim = dir_to_player;
+                }
+                tint = ENEMY_COLOR.mix(&MELEE_TELL_COLOR, k);
+                swell = 0.22 * k;
+                if t >= MELEE_WINDUP {
+                    let mut shape = SlashShape::crescent(2);
+                    shape.color = MELEE_TELL_COLOR;
+                    shape.radius = 70.0;
+                    spawn_slash_attached(&mut commands, &mut meshes, &assets, entity, shape, 0.24);
+                    sfx.play_pitched(Sfx::SwingHeavy, 0.8);
+                    if let Ok((_, mut sq)) = visual_q.get_mut(visual.0) {
+                        sq.stretch(0.6);
+                    }
+                    Mode::MeleeStrike { t: MELEE_STRIKE, hit_done: false }
+                } else {
+                    Mode::MeleeWindup { t }
+                }
+            }
+            Mode::MeleeStrike { t, hit_done } => {
+                let t = t - dt;
+                if t <= 0.0 { Mode::MeleeRecover { t: MELEE_RECOVER } } else { Mode::MeleeStrike { t, hit_done } }
+            }
+            Mode::MeleeRecover { t } => {
+                let t = t - dt;
+                if t <= 0.0 {
+                    brain.melee_cd = 2.6 + ((time.elapsed_secs() * 3.1).sin() + 1.0) * 0.8;
+                    brain.shot_cd = brain.shot_cd.max(0.5);
+                    Mode::Idle
+                } else {
+                    Mode::MeleeRecover { t }
+                }
+            }
+            Mode::Stunned { t } => {
+                let t = t - dt;
+                tint = ENEMY_COLOR.mix(&STUN_COLOR, 0.6);
+                if t <= 0.0 {
+                    brain.shot_cd = brain.shot_cd.max(0.8);
+                    brain.melee_cd = brain.melee_cd.max(1.2);
+                    Mode::Idle
+                } else {
+                    Mode::Stunned { t }
+                }
+            }
+        };
+
+        // Facing: locked to the swing while meleeing, dizzy wobble when stunned.
+        match brain.mode {
+            Mode::MeleeWindup { .. } | Mode::MeleeStrike { .. } | Mode::Charging { .. } | Mode::Bursting { .. } => {
+                let target = Quat::from_rotation_arc_2d(Vec2::Y, brain.aim);
+                tf.rotation = tf.rotation.rotate_towards(target, 25.0 * dt);
+            }
+            Mode::Stunned { t } => {
+                tf.rotation = Quat::from_rotation_z((t * 14.0).sin() * 0.35) * tf.rotation;
+            }
+            _ => {}
         }
 
-        if !in_range {
-            continue;
-        }
-
-        shooter.cooldown.tick(time.delta());
-        if shooter.cooldown.is_finished() {
-            shooter.charging = shooter.telegraph;
-            sfx.play(Sfx::Charge);
-            let next = 1.2 + 0.25 * ((time.elapsed_secs() * 7.3).sin() + 1.0);
-            shooter.cooldown = Timer::from_seconds(next, TimerMode::Once);
+        if let Ok((mat, mut sq)) = visual_q.get_mut(visual.0) {
+            if let Some(m) = materials.get_mut(&mat.0) {
+                m.color = tint;
+            }
+            if swell > 0.0 {
+                sq.offset = sq.offset.lerp(Vec2::splat(swell), 0.5);
+            }
         }
     }
 }
 
-fn fire(
+/// Apply a melee strike to the player: parry stuns the enemy, block costs
+/// posture, shifting dodges it, otherwise it hurts.
+pub fn resolve_enemy_melee(
+    mut commands: Commands,
+    mut enemy_q: Query<(&Transform, &mut Brain, &mut Knockback), (With<Enemy>, Without<Player>)>,
+    mut player_q: Query<(&Transform, &mut Player, &PlayerAction, &mut Health, &mut Posture, &Visual)>,
+    mut squash_q: Query<&mut Squash>,
+    mut sfx: ResMut<SfxQueue>,
+    mut feel: ResMut<CombatFeel>,
+    mut fx: ResMut<GridFx>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    assets: Res<SlashAssets>,
+    palette: Res<FxPalette>,
+) {
+    let Ok((ptf, mut player, action, mut health, mut posture, pvis)) = player_q.single_mut() else { return };
+    let ppos = ptf.translation.truncate();
+
+    for (etf, mut brain, mut knock) in &mut enemy_q {
+        let Mode::MeleeStrike { t, hit_done: false } = brain.mode else { continue };
+        let epos = etf.translation.truncate();
+        let to_p = ppos - epos;
+        let in_reach = to_p.length() <= MELEE_RANGE + player.hitbox_radius
+            && to_p.normalize_or_zero().dot(brain.aim) >= MELEE_HALF_ANGLE.cos();
+        if !in_reach {
+            continue;
+        }
+        brain.mode = Mode::MeleeStrike { t, hit_done: true };
+        let dir = brain.aim;
+        let contact = epos + dir * (to_p.length() * 0.7);
+
+        if player.invuln > 0.0 {
+            // Shifted through it: tiny "whiff" feedback only.
+            continue;
+        }
+
+        match action {
+            PlayerAction::ParryActive => {
+                brain.stun();
+                knock.0 += -dir * 520.0;
+                sfx.play(Sfx::Parry);
+                sfx.play_pitched(Sfx::HitHeavy, 1.3);
+                feel.punch(0.65, 0.16);
+                feel.zoom_punch(0.07);
+                feel.kick(-dir, 320.0);
+                posture.current = (posture.current + posture.parry_gain * 3).min(posture.max);
+                fx.flash(contact, -dir, 1.6, 600.0, 1.0);
+                let mut wave = SlashShape::shockwave();
+                wave.color = palette.parry_color();
+                spawn_shockwave(&mut commands, &mut meshes, &assets, contact, wave, 0.45, 0.3);
+                spawn_sparks(&mut commands, &mut meshes, &mut materials, contact, -dir, 1.2, 18, 900.0, palette.parry_color(), 77);
+            }
+            PlayerAction::Block => {
+                posture.current -= posture.block_cost * 3;
+                if posture.current <= posture.min {
+                    posture.current = posture.min;
+                    health.current -= MELEE_DAMAGE / 2;
+                }
+                player.lunge += dir * 420.0;
+                sfx.play_pitched(Sfx::Block, 0.8);
+                feel.punch(0.4, 0.06);
+                feel.kick(dir, 260.0);
+                spawn_sparks(&mut commands, &mut meshes, &mut materials, contact, -dir, 0.9, 8, 600.0, palette.parry_color(), 78);
+            }
+            _ => {
+                health.current -= MELEE_DAMAGE;
+                player.lunge += dir * 700.0;
+                sfx.play(Sfx::Hurt);
+                sfx.play_pitched(Sfx::HitHeavy, 0.7);
+                feel.punch(0.7, 0.09);
+                feel.kick(dir, 480.0);
+                fx.flash(ppos, dir, 1.2, 500.0, 0.8);
+                if let Ok(mut sq) = squash_q.get_mut(pvis.0) {
+                    sq.pop(-0.5);
+                    sq.poke_world(-dir, 1.4);
+                }
+                commands.entity(pvis.0).insert(HitFlash {
+                    timer: Timer::from_seconds(0.2, TimerMode::Once),
+                    base: crate::player::PLAYER_COLOR,
+                });
+                spawn_sparks(&mut commands, &mut meshes, &mut materials, ppos, dir, 0.8, 10, 700.0, MELEE_TELL_COLOR, 79);
+            }
+        }
+    }
+}
+
+/// Telegraph shapes follow their enemy and animate with its mode.
+pub fn update_telegraphs(
+    time: Res<Time>,
+    enemy_q: Query<(&Transform, &Brain, &Telegraphs, &Enemy)>,
+    mut shapes: Query<(&mut Transform, &mut Visibility, Option<&MeshMaterial2d<ColorMaterial>>), (Without<Enemy>, Without<Player>)>,
+    mut text_colors: Query<&mut TextColor>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    player_q: Query<&Transform, (With<Player>, Without<Enemy>)>,
+) {
+    let now = time.elapsed_secs();
+    let player_pos = player_q.single().map(|t| t.translation.truncate()).ok();
+
+    for (etf, brain, tel, enemy) in &enemy_q {
+        let pos = etf.translation.truncate();
+        let r = enemy.hitbox_radius;
+
+        let mut set = |e: Entity, visible: bool, tf: Transform, alpha: f32, color: Option<Color>| {
+            if let Ok((mut t, mut v, mat)) = shapes.get_mut(e) {
+                *v = if visible { Visibility::Inherited } else { Visibility::Hidden };
+                if visible {
+                    *t = tf;
+                    if let Some(m) = mat.and_then(|m| materials.get_mut(&m.0)) {
+                        if let Some(c) = color {
+                            m.color = c;
+                        }
+                        m.color.set_alpha(alpha);
+                    }
+                }
+            }
+        };
+
+        // Aim laser + closing ring while charging a shot.
+        if let Mode::Charging { t } = brain.mode {
+            let k = (t / SHOT_CHARGE).clamp(0.0, 1.0);
+            let locked = k >= AIM_LOCK;
+            let blink = if locked && (now * 40.0).sin() > 0.0 { 1.0 } else { 0.0 };
+            let width = 1.5 + 3.0 * k;
+            let len = 900.0;
+            let rot = Quat::from_rotation_arc_2d(Vec2::Y, brain.aim);
+            let start = pos + brain.aim * (r + 6.0);
+            let center = start + brain.aim * len * 0.5;
+            let color = if locked { Color::WHITE.mix(&SHOT_TELL_COLOR, 1.0 - blink) } else { SHOT_TELL_COLOR };
+            set(
+                tel.aim,
+                true,
+                Transform::from_translation(center.extend(0.5)).with_rotation(rot).with_scale(Vec3::new(width, len, 1.0)),
+                0.12 + 0.55 * k,
+                Some(color),
+            );
+            let ring_r = r * (3.2 - 2.0 * k);
+            set(
+                tel.ring,
+                true,
+                Transform::from_translation(pos.extend(3.0)).with_scale(Vec3::splat(ring_r)),
+                0.25 + 0.6 * k,
+                Some(SHOT_TELL_COLOR),
+            );
+        } else {
+            set(tel.aim, false, Transform::default(), 0.0, None);
+            set(tel.ring, false, Transform::default(), 0.0, None);
+        }
+
+        // Danger zone that fills up before a melee swing.
+        let zone = match brain.mode {
+            Mode::MeleeWindup { t } => Some((t / MELEE_WINDUP).clamp(0.0, 1.0)),
+            Mode::MeleeStrike { .. } => Some(1.0),
+            _ => None,
+        };
+        if let Some(k) = zone {
+            let rot = Quat::from_rotation_arc_2d(Vec2::Y, brain.aim);
+            let base = Transform::from_translation(pos.extend(-1.0)).with_rotation(rot);
+            let pulse = 0.5 + 0.5 * (now * 22.0).sin();
+            set(tel.zone, true, base, 0.10 + 0.12 * pulse, Some(MELEE_TELL_COLOR));
+            set(
+                tel.zone_fill,
+                true,
+                base.with_translation(pos.extend(-0.9)).with_scale(Vec3::splat(k.max(0.02))),
+                0.25 + 0.35 * k,
+                Some(MELEE_TELL_COLOR),
+            );
+            // "!" pops above the enemy.
+            let pop = 1.0 + 0.6 * (1.0 - (k * 5.0).min(1.0));
+            set(
+                tel.bang,
+                k < 1.0,
+                Transform::from_translation((pos + Vec2::Y * (r + 30.0)).extend(8.0)).with_scale(Vec3::splat(pop)),
+                1.0,
+                None,
+            );
+        } else {
+            set(tel.zone, false, Transform::default(), 0.0, None);
+            set(tel.zone_fill, false, Transform::default(), 0.0, None);
+            set(tel.bang, false, Transform::default(), 0.0, None);
+        }
+        if let Ok(mut c) = text_colors.get_mut(tel.bang) {
+            c.0 = MELEE_TELL_COLOR;
+        }
+
+        // The pupil looks at the player (local space of the rotating body).
+        if let (Some(pp), Ok((mut eye_tf, _, _))) = (player_pos, shapes.get_mut(tel.eye)) {
+            let world_dir = (pp - pos).normalize_or_zero();
+            let local = (etf.rotation.inverse() * world_dir.extend(0.0)).truncate();
+            let dizzy = if brain.stunned() { Vec2::from_angle(now * 12.0) * 3.0 } else { Vec2::ZERO };
+            let target = local * 3.5 + dizzy;
+            let cur = eye_tf.translation.truncate();
+            eye_tf.translation = cur.lerp(target, 0.35).extend(0.2);
+        }
+    }
+}
+
+/// Bullet look: hot core, coloured body, soft halo and a fading streak.
+pub fn fire(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<ColorMaterial>,
     from: Vec2,
-    at: Vec2,
+    direction: Vec2,
+    player_owned: bool,
 ) {
-    let direction = (at - from).normalize_or_zero();
+    let direction = direction.normalize_or(Vec2::Y);
     let start = from + direction * 40.0;
-    let bullet = Bullet { direction, ..default() };
-    commands.spawn((
+    let color = if player_owned { Color::srgb(0.45, 1.0, 0.9) } else { BULLET_COLOR };
+    let bullet = Bullet {
+        direction,
+        speed: if player_owned { 950.0 } else { 430.0 },
+        lifetime: if player_owned { 1.5 } else { 3.0 },
+        ..default()
+    };
+    let blend = |c: Color| ColorMaterial { color: c, alpha_mode: AlphaMode2d::Blend, ..default() };
+
+    let mut e = commands.spawn((
         DespawnOnExit(GameState::Playing),
-        EnemyBullet,
-        Mesh2d(meshes.add(Circle::new(9.0))),
-        MeshMaterial2d(materials.add(BULLET_COLOR)),
+        Mesh2d(meshes.add(Capsule2d::new(6.0, 12.0))),
+        MeshMaterial2d(materials.add(color)),
         LifeTime(Timer::from_seconds(bullet.lifetime, TimerMode::Once)),
-        Transform::from_xyz(start.x, start.y, 1.0),
-        Collider::ball(9.0),
-        Sensor,
-        Health::default(),
-        CollisionGroups::new(GROUP_ENEMY, Group::ALL),
+        Transform::from_xyz(start.x, start.y, 1.0)
+            .with_rotation(Quat::from_rotation_arc_2d(Vec2::Y, direction)),
+        BulletPulse,
         bullet,
-        children![(
-            // Soft halo so bullets read on the dark grid.
-            Mesh2d(meshes.add(Circle::new(16.0))),
-            MeshMaterial2d(materials.add(BULLET_COLOR.with_alpha(0.25))),
-            Transform::from_xyz(0.0, 0.0, -0.1),
-        )],
+        children![
+            (
+                Mesh2d(meshes.add(Capsule2d::new(3.0, 8.0))),
+                MeshMaterial2d(materials.add(Color::srgb(1.0, 0.97, 0.9))),
+                Transform::from_xyz(0.0, 2.0, 0.1),
+            ),
+            (
+                Mesh2d(meshes.add(Circle::new(17.0))),
+                MeshMaterial2d(materials.add(blend(color.with_alpha(0.18)))),
+                Transform::from_xyz(0.0, 0.0, -0.2),
+            ),
+            (
+                Mesh2d(meshes.add(streak_mesh(color, if player_owned { 70.0 } else { 46.0 }))),
+                MeshMaterial2d(materials.add(blend(Color::WHITE))),
+                Transform::from_xyz(0.0, 0.0, -0.1),
+            ),
+        ],
     ));
+    if player_owned {
+        e.insert(PlayerBullet);
+    } else {
+        e.insert((
+            EnemyBullet,
+            Collider::ball(8.0),
+            Sensor,
+            Health::default(),
+            CollisionGroups::new(GROUP_ENEMY, Group::ALL),
+        ));
+    }
 }
 
-/// Debug: Space makes every enemy fire immediately.
+/// A tapered trail behind the bullet, fading to nothing (vertex alpha).
+fn streak_mesh(color: Color, length: f32) -> Mesh {
+    let c = color.to_linear();
+    let head = [c.red, c.green, c.blue, 0.75];
+    let tail = [c.red, c.green, c.blue, 0.0];
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_POSITION,
+        vec![[-6.0, 0.0, 0.0], [6.0, 0.0, 0.0], [0.0, -length, 0.0]],
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![head, head, tail]);
+    mesh.insert_indices(Indices::U32(vec![0, 1, 2]));
+    mesh
+}
+
+/// Bullets throb slightly so they read as dangerous.
+#[derive(Component)]
+pub struct BulletPulse;
+
+pub fn pulse_bullets(time: Res<Time>, mut q: Query<&mut Transform, With<BulletPulse>>) {
+    let t = time.elapsed_secs();
+    for mut tf in &mut q {
+        let s = 1.0 + 0.12 * (t * 30.0).sin();
+        tf.scale = Vec3::new(s, 1.0 + 0.08 * (t * 30.0).cos(), 1.0);
+    }
+}
+
+/// Parried bullets fly back and hurt enemies.
+#[derive(Component)]
+pub struct PlayerBullet;
+
+pub fn player_bullet_hits(
+    mut commands: Commands,
+    bullets: Query<(Entity, &Transform, &Bullet), With<PlayerBullet>>,
+    mut enemies: Query<(&Transform, &Enemy, &mut Health, &mut Knockback, &mut Brain, &Visual), Without<PlayerBullet>>,
+    mut squash_q: Query<&mut Squash>,
+    mut sfx: ResMut<SfxQueue>,
+    mut feel: ResMut<CombatFeel>,
+    mut fx: ResMut<GridFx>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    palette: Res<FxPalette>,
+) {
+    for (be, btf, bullet) in &bullets {
+        let bpos = btf.translation.truncate();
+        for (etf, enemy, mut health, mut knock, mut brain, vis) in &mut enemies {
+            let epos = etf.translation.truncate();
+            if bpos.distance(epos) > enemy.hitbox_radius + 10.0 {
+                continue;
+            }
+            health.current -= 25;
+            knock.0 += bullet.direction * 520.0;
+            brain.interrupt();
+            sfx.play(Sfx::HitHeavy);
+            feel.punch(0.5, 0.09);
+            feel.kick(bullet.direction, 360.0);
+            fx.flash(epos, bullet.direction, 1.4, 520.0, 0.8);
+            spawn_sparks(&mut commands, &mut meshes, &mut materials, epos, bullet.direction, 1.0, 14, 850.0, palette.parry_color(), be.to_bits());
+            if let Ok(mut sq) = squash_q.get_mut(vis.0) {
+                sq.stretch(-0.5);
+                sq.poke_world(-bullet.direction, 1.6);
+            }
+            commands.entity(vis.0).insert(HitFlash {
+                timer: Timer::from_seconds(0.14, TimerMode::Once),
+                base: ENEMY_COLOR,
+            });
+            commands.entity(be).despawn();
+            break;
+        }
+    }
+}
+
+/// Debug: F makes every enemy fire immediately.
 pub fn shoot_player(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -317,13 +768,9 @@ pub fn shoot_player(
     let Ok(player_transform) = player_query.single() else { return; };
 
     for transform in enemy_query.iter() {
-        fire(
-            &mut commands,
-            &mut meshes,
-            &mut materials,
-            transform.translation.truncate(),
-            player_transform.translation.truncate(),
-        );
+        let from = transform.translation.truncate();
+        let dir = player_transform.translation.truncate() - from;
+        fire(&mut commands, &mut meshes, &mut materials, from, dir, false);
     }
 }
 
@@ -355,7 +802,7 @@ pub fn draw_detect_dist(
 
 pub fn detect_player_in_range(
     player_q: Query<&Transform, With<Player>>,
-    mut enemy_q: Query<(&mut Transform, &mut Enemy), Without<Player>>,
+    mut enemy_q: Query<(&mut Transform, &mut Enemy, &Brain), Without<Player>>,
     time: Res<Time>
 ) {
     let dt = time.delta_secs();
@@ -370,7 +817,7 @@ pub fn detect_player_in_range(
     let player_pos = player_transform.translation.truncate();
     let facing_axis = Vec2::Y;
 
-    for (mut transform, mut enemy) in enemy_q.iter_mut() {
+    for (mut transform, mut enemy, brain) in enemy_q.iter_mut() {
         let to_player = player_pos - transform.translation.truncate();
         let len_sq = to_player.length_squared();
 
@@ -382,7 +829,10 @@ pub fn detect_player_in_range(
         // Player is in range
         enemy.player_in_range = true;
 
-        // Face player
+        // Face player (the brain owns facing while attacking or stunned).
+        if !matches!(brain.mode, Mode::Idle | Mode::MeleeRecover { .. }) {
+            continue;
+        }
         let target_rot = Quat::from_rotation_arc_2d(facing_axis, to_player.normalize());
         transform.rotation = transform.rotation.rotate_towards(target_rot, enemy.turn_speed * dt);
     }
@@ -399,28 +849,76 @@ pub fn spawn_enemy(
         ..default()
     };
     let r = base_enemy.hitbox_radius;
+    let blend = |c: Color| ColorMaterial { color: c, alpha_mode: AlphaMode2d::Blend, ..default() };
 
+    let (jelly, jelly_mesh) = JellyBody::new(r, meshes, transform.translation.x * 0.37);
+    let pupil = commands
+        .spawn((
+            Mesh2d(meshes.add(Circle::new(5.0))),
+            MeshMaterial2d(materials.add(Color::srgb(0.12, 0.05, 0.1))),
+            Transform::from_xyz(0.0, 0.0, 0.2),
+        ))
+        .id();
+    let eye = commands
+        .spawn((
+            Mesh2d(meshes.add(Circle::new(10.5))),
+            MeshMaterial2d(materials.add(Color::srgb(1.0, 0.97, 0.95))),
+            Transform::from_xyz(0.0, r * 0.38, 0.1),
+        ))
+        .add_child(pupil)
+        .id();
     let visual = commands
         .spawn((
-            Mesh2d(meshes.add(Circle::new(r))),
+            jelly_mesh,
+            jelly,
             MeshMaterial2d(materials.add(ENEMY_COLOR)),
             Transform::default(),
             Squash::default(),
-            children![(
-                // "Eye" so you can read which way it is aiming.
-                Mesh2d(meshes.add(Triangle2d::new(
-                    Vec2::new(0.0, r + 14.0),
-                    Vec2::new(-10.0, r - 4.0),
-                    Vec2::new(10.0, r - 4.0),
-                ))),
-                MeshMaterial2d(materials.add(Color::srgb(1.0, 0.75, 0.6))),
-                Transform::from_xyz(0.0, 0.0, 0.1),
-            )],
         ))
+        .add_child(eye)
         .id();
 
+    // Telegraph shapes live in world space and are positioned each frame.
+    let scoped = DespawnOnExit(GameState::Playing);
+    let aim = commands.spawn((
+        scoped.clone(),
+        Mesh2d(meshes.add(Rectangle::new(1.0, 1.0))),
+        MeshMaterial2d(materials.add(blend(SHOT_TELL_COLOR.with_alpha(0.0)))),
+        Transform::default(),
+        Visibility::Hidden,
+    )).id();
+    let ring = commands.spawn((
+        scoped.clone(),
+        Mesh2d(meshes.add(Annulus::new(0.9, 1.0))),
+        MeshMaterial2d(materials.add(blend(SHOT_TELL_COLOR.with_alpha(0.0)))),
+        Transform::default(),
+        Visibility::Hidden,
+    )).id();
+    let zone = commands.spawn((
+        scoped.clone(),
+        Mesh2d(meshes.add(CircularSector::new(MELEE_RANGE + 20.0, MELEE_HALF_ANGLE))),
+        MeshMaterial2d(materials.add(blend(MELEE_TELL_COLOR.with_alpha(0.0)))),
+        Transform::default(),
+        Visibility::Hidden,
+    )).id();
+    let zone_fill = commands.spawn((
+        scoped.clone(),
+        Mesh2d(meshes.add(CircularSector::new(MELEE_RANGE + 20.0, MELEE_HALF_ANGLE))),
+        MeshMaterial2d(materials.add(blend(MELEE_TELL_COLOR.with_alpha(0.0)))),
+        Transform::default(),
+        Visibility::Hidden,
+    )).id();
+    let bang = commands.spawn((
+        scoped.clone(),
+        Text2d::new("!"),
+        TextFont::from_font_size(40.0),
+        TextColor(MELEE_TELL_COLOR),
+        Transform::default(),
+        Visibility::Hidden,
+    )).id();
+
     let enemy = commands.spawn((
-        DespawnOnExit(GameState::Playing),
+        scoped.clone(),
         transform,
         Visibility::default(),
         RigidBody::KinematicVelocityBased,
@@ -432,21 +930,24 @@ pub fn spawn_enemy(
         Health::default(),
         CollisionGroups::new(GROUP_ENEMY, Group::ALL),
         Knockback::default(),
-        Shooter::default(),
+    )).insert((
+        Brain::default(),
         Visual(visual),
-        base_enemy
+        Telegraphs { aim, ring, zone, zone_fill, bang, eye: pupil },
+        base_enemy,
     )).id();
     commands.entity(visual).insert(ChildOf(enemy));
 
-    // Small floating health bar.
+    // Small floating health bar (only shown once damaged).
     commands.spawn((
-        DespawnOnExit(GameState::Playing),
+        scoped,
         EnemyHealthBar { target: enemy },
-        Mesh2d(meshes.add(Rectangle::new(60.0, 5.0))),
-        MeshMaterial2d(materials.add(Color::srgba(1.0, 1.0, 1.0, 0.15))),
+        Mesh2d(meshes.add(Rectangle::new(56.0, 4.0))),
+        MeshMaterial2d(materials.add(blend(Color::srgba(1.0, 1.0, 1.0, 0.15)))),
         Transform::from_translation(transform.translation),
+        Visibility::Hidden,
         children![(
-            Mesh2d(meshes.add(Rectangle::new(60.0, 5.0))),
+            Mesh2d(meshes.add(Rectangle::new(56.0, 4.0))),
             MeshMaterial2d(materials.add(ENEMY_COLOR)),
             Transform::from_xyz(0.0, 0.0, 0.1),
             HealthFill,
@@ -460,21 +961,22 @@ pub struct HealthFill;
 pub fn update_enemy_health_bars(
     mut commands: Commands,
     enemy_q: Query<(&Transform, &Health), With<Enemy>>,
-    mut bar_q: Query<(Entity, &EnemyHealthBar, &mut Transform, &Children), Without<Enemy>>,
+    mut bar_q: Query<(Entity, &EnemyHealthBar, &mut Transform, &mut Visibility, &Children), Without<Enemy>>,
     mut fill_q: Query<&mut Transform, (With<HealthFill>, Without<Enemy>, Without<EnemyHealthBar>)>,
 ) {
-    for (bar_entity, bar, mut tf, children) in &mut bar_q {
+    for (bar_entity, bar, mut tf, mut vis, children) in &mut bar_q {
         let Ok((enemy_tf, health)) = enemy_q.get(bar.target) else {
             commands.entity(bar_entity).despawn();
             continue;
         };
-        tf.translation = enemy_tf.translation + Vec3::new(0.0, -58.0, 3.0);
+        *vis = if health.current < health.max { Visibility::Inherited } else { Visibility::Hidden };
+        tf.translation = enemy_tf.translation + Vec3::new(0.0, -52.0, 3.0);
         let pct = (health.current as f32 / health.max as f32).clamp(0.0, 1.0);
         for child in children.iter() {
             if let Ok(mut fill) = fill_q.get_mut(child) {
                 let current = fill.scale.x;
                 fill.scale.x = current + (pct - current) * 0.25;
-                fill.translation.x = -30.0 * (1.0 - fill.scale.x);
+                fill.translation.x = -28.0 * (1.0 - fill.scale.x);
             }
         }
     }
@@ -483,16 +985,17 @@ pub fn update_enemy_health_bars(
 /// Enemies at 0 HP pop in a burst; the next wave arrives shortly after.
 pub fn enemy_death(
     mut commands: Commands,
-    enemy_q: Query<(Entity, &Transform, &Health), With<Enemy>>,
+    enemy_q: Query<(Entity, &Transform, &Health, &Telegraphs), With<Enemy>>,
     mut waves: ResMut<Waves>,
     mut feel: ResMut<CombatFeel>,
     mut fx: ResMut<GridFx>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
     assets: Res<SlashAssets>,
     palette: Res<FxPalette>,
     mut sfx: ResMut<SfxQueue>,
 ) {
-    for (entity, tf, health) in &enemy_q {
+    for (entity, tf, health, tel) in &enemy_q {
         if health.current > health.min {
             continue;
         }
@@ -507,18 +1010,65 @@ pub fn enemy_death(
         let mut wave = SlashShape::shockwave();
         wave.color = palette.attack_color();
         spawn_shockwave(&mut commands, &mut meshes, &assets, pos, wave, 0.6, 0.25);
-        for (i, dir) in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y].into_iter().enumerate() {
-            let mut s = SlashShape::heavy();
-            s.color = palette.attack_color();
-            spawn_slash_cluster(&mut commands, &mut meshes, &assets, pos, dir, s, 0.3, 2, waves.kills as u64 * 31 + i as u64);
+        spawn_sparks(&mut commands, &mut meshes, &mut materials, pos, Vec2::Y, std::f32::consts::PI, 28, 1000.0, ENEMY_COLOR, waves.kills as u64 * 31);
+        spawn_sparks(&mut commands, &mut meshes, &mut materials, pos, Vec2::X, std::f32::consts::PI, 16, 700.0, palette.spark_color(), waves.kills as u64 * 57);
+        // Goo blobs that splat outward.
+        for i in 0..7 {
+            let a = i as f32 / 7.0 * std::f32::consts::TAU + waves.kills as f32;
+            let dir = Vec2::from_angle(a);
+            commands.spawn((
+                DespawnOnExit(GameState::Playing),
+                Mesh2d(meshes.add(Circle::new(6.0 + (i % 3) as f32 * 3.0))),
+                MeshMaterial2d(materials.add(ColorMaterial { color: ENEMY_COLOR, alpha_mode: AlphaMode2d::Blend, ..default() })),
+                Transform::from_translation(pos.extend(2.0)),
+                Goo { vel: dir * (260.0 + (i * 53 % 200) as f32), timer: Timer::from_seconds(0.6, TimerMode::Once) },
+            ));
         }
 
+        for e in [tel.aim, tel.ring, tel.zone, tel.zone_fill, tel.bang] {
+            commands.entity(e).despawn();
+        }
         commands.entity(entity).despawn();
         if waves.respawn.is_none() {
-            waves.respawn = Some(Timer::from_seconds(1.4, TimerMode::Once));
+            waves.respawn = Some(Timer::from_seconds(1.6, TimerMode::Once));
         }
     }
 }
+
+#[derive(Component)]
+pub struct Goo {
+    vel: Vec2,
+    timer: Timer,
+}
+
+pub fn animate_goo(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut q: Query<(Entity, &mut Goo, &mut Transform, &MeshMaterial2d<ColorMaterial>)>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+) {
+    let dt = time.delta_secs();
+    for (e, mut g, mut tf, mat) in &mut q {
+        g.timer.tick(time.delta());
+        let v = g.vel;
+        tf.translation += (v * dt).extend(0.0);
+        g.vel *= (-6.0 * dt).exp();
+        let k = 1.0 - g.timer.fraction();
+        // Squish flat as it slows, like it splatted.
+        let speed = v.length() / 400.0;
+        tf.rotation = Quat::from_rotation_z(v.to_angle());
+        tf.scale = Vec3::new(1.0 + speed * 0.8, (1.0 - speed * 0.3).max(0.5), 1.0) * (0.4 + 0.6 * k);
+        if let Some(m) = materials.get_mut(&mat.0) {
+            m.color.set_alpha(k);
+        }
+        if g.timer.is_finished() {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+#[derive(Component)]
+pub struct WaveBanner(Timer);
 
 pub fn respawn_waves(
     time: Res<Time>,
@@ -529,6 +1079,7 @@ pub fn respawn_waves(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     mut sfx: ResMut<SfxQueue>,
+    fonts: Res<GameFonts>,
 ) {
     let Some(timer) = waves.respawn.as_mut() else { return };
     if !timer.tick(time.delta()).is_finished() {
@@ -541,10 +1092,76 @@ pub fn respawn_waves(
 
     let player_y = player_q.single().map(|t| t.translation.y).unwrap_or(0.0);
     let y = if player_y < 0.0 { 240.0 } else { -240.0 };
+    waves.wave += 1;
     let count = (1 + waves.kills / 2).min(3);
     sfx.play(Sfx::Wave);
     for i in 0..count {
         let x = (i as f32 - (count - 1) as f32 * 0.5) * 220.0;
         spawn_enemy(&mut commands, &mut meshes, &mut materials, Transform::from_xyz(x, y, 0.0));
+    }
+    spawn_wave_banner(&mut commands, &fonts, waves.wave);
+}
+
+pub fn spawn_wave_banner(commands: &mut Commands, fonts: &GameFonts, wave: u32) {
+    commands.spawn((
+        DespawnOnExit(GameState::Playing),
+        WaveBanner(Timer::from_seconds(1.4, TimerMode::Once)),
+        Text::new(format!("WAVE {wave}")),
+        TextFont::from_font_size(54.0).with_font(fonts.title.clone()),
+        TextColor(Color::srgb(1.0, 0.85, 0.4)),
+        TextLayout::new_with_justify(Justify::Center),
+        Node {
+            position_type: PositionType::Absolute,
+            top: Val::Percent(18.0),
+            width: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        UiTransform::default(),
+    ));
+}
+
+pub fn animate_wave_banner(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut q: Query<(Entity, &mut WaveBanner, &mut TextColor, &mut UiTransform)>,
+) {
+    for (e, mut b, mut color, mut tf) in &mut q {
+        b.0.tick(time.delta());
+        let t = b.0.fraction();
+        // Slam in, hold, fade.
+        let s = if t < 0.12 { 1.8 - 0.8 * (t / 0.12) } else { 1.0 };
+        tf.scale = Vec2::splat(s);
+        color.0.set_alpha(if t > 0.7 { 1.0 - (t - 0.7) / 0.3 } else { 1.0 });
+        if b.0.is_finished() {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+#[derive(Component)]
+pub struct KillCounter;
+
+pub fn update_kill_counter(waves: Res<Waves>, mut q: Query<&mut Text, With<KillCounter>>) {
+    if !waves.is_changed() {
+        return;
+    }
+    for mut text in &mut q {
+        **text = format!("WAVE {}   KILLS {}", waves.wave.max(1), waves.kills);
+    }
+}
+
+/// Subtle arena border so you know where the walls are.
+pub fn draw_arena(mut gizmos: Gizmos, palette: Res<FxPalette>) {
+    let c = palette.grid_impact_color().with_alpha(0.35);
+    gizmos.rect_2d(Isometry2d::IDENTITY, Vec2::splat(PLAYER_BOUND * 2.0 + 24.0), c);
+}
+
+/// Keep the player inside the arena without killing their momentum along it.
+pub fn confine_player(mut q: Query<(&Transform, &mut Velocity), With<Player>>) {
+    for (tf, mut vel) in &mut q {
+        let p = tf.translation.truncate();
+        if p.x.abs() > PLAYER_BOUND && vel.linvel.x * p.x > 0.0 { vel.linvel.x = 0.0; }
+        if p.y.abs() > PLAYER_BOUND && vel.linvel.y * p.y > 0.0 { vel.linvel.y = 0.0; }
     }
 }

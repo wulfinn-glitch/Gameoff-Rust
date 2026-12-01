@@ -329,21 +329,31 @@ pub fn spawn_player(
 
     // Spawn Player (Lot of Components)
     let r = player.hitbox_radius;
+    let (jelly, jelly_mesh) = crate::jelly::JellyBody::new(r, meshes, 1.7);
+    let eye_white = materials.add(Color::srgb(1.0, 1.0, 1.0));
+    let pupil = materials.add(Color::srgb(0.1, 0.1, 0.18));
+    // Two eyes looking forward: shows which way you'll swing.
+    let eye = |x: f32, meshes: &mut Assets<Mesh>| {
+        (
+            Mesh2d(meshes.add(Ellipse::new(4.5, 6.0))),
+            MeshMaterial2d(eye_white.clone()),
+            Transform::from_xyz(x, r * 0.42, 0.1),
+            children![(
+                Mesh2d(meshes.add(Circle::new(2.6))),
+                MeshMaterial2d(pupil.clone()),
+                Transform::from_xyz(0.0, 1.8, 0.1),
+            )],
+        )
+    };
+    let left = eye(-6.5, meshes);
+    let right = eye(6.5, meshes);
     let visual = commands.spawn((
-        Mesh2d(meshes.add(Circle::new(r))),
+        jelly_mesh,
+        jelly,
         MeshMaterial2d(materials.add(PLAYER_COLOR)),
         Transform::from_xyz(0.0, 0.0, 2.0),
         Squash::default(),
-        children![(
-            // Nose: shows which way you'll swing.
-            Mesh2d(meshes.add(Triangle2d::new(
-                Vec2::new(0.0, r + 11.0),
-                Vec2::new(-8.0, r - 3.0),
-                Vec2::new(8.0, r - 3.0),
-            ))),
-            MeshMaterial2d(materials.add(Color::srgb(0.95, 0.95, 1.0))),
-            Transform::from_xyz(0.0, 0.0, 0.1),
-        )],
+        children![left, right],
     )).id();
 
     let player = commands.spawn((
@@ -470,7 +480,7 @@ pub fn resolve_attack_hits(
     rapier: ReadRapierContext,
     player_q: Query<(&PlayerAction, &Transform, &Combo), With<Player>>,
     hitbox_q: Query<(Entity, &HitboxKind)>,
-    mut enemy_q: Query<(&Transform, &mut Health, &mut Knockback, &Visual), With<Enemy>>,
+    mut enemy_q: Query<(&Transform, &mut Health, &mut Knockback, &Visual, &mut crate::enemy::Brain), With<Enemy>>,
     mut squash_q: Query<&mut Squash>,
     mut already_hit: Local<HashSet<Entity>>,
     mut fx: ResMut<GridFx>,
@@ -501,7 +511,7 @@ pub fn resolve_attack_hits(
 
             let other = if a == sensor { b } else { a };
 
-            let Ok((enemy_transform, mut health, mut knock, visual)) = enemy_q.get_mut(other) else { continue; };
+            let Ok((enemy_transform, mut health, mut knock, visual, mut brain)) = enemy_q.get_mut(other) else { continue; };
 
             // One hit per swing per enemy
             if !already_hit.insert(other){
@@ -513,8 +523,14 @@ pub fn resolve_attack_hits(
                 1 => 12,
                 _ => 16,
             };
+            // Stunned (parried) enemies take bonus damage: the payoff for a parry.
+            let damage = if brain.stunned() { damage * 3 / 2 } else { damage };
             health.current -= damage;
             let finisher = combo.step + 1 >= combo.max;
+            if finisher {
+                // The heavy hit cancels whatever it was winding up.
+                brain.interrupt();
+            }
             if finisher {
                 sfx.play(Sfx::HitHeavy);
             } else {
@@ -569,6 +585,7 @@ pub fn resolve_attack_hits(
             // Squash the enemy away from the hit and flash it.
             if let Ok(mut squash) = squash_q.get_mut(visual.0) {
                 squash.stretch(if finisher { -0.55 } else { -0.35 });
+                squash.poke_world(-dir, if finisher { 2.0 } else { 1.1 });
             }
             commands.entity(visual.0).insert(HitFlash {
                 timer: Timer::from_seconds(if finisher { 0.14 } else { 0.09 }, TimerMode::Once),
@@ -609,6 +626,7 @@ pub fn receive_bullet_hits(
                 feel.kick(dir, 420.0);
                 if let Ok(mut squash) = squash_q.get_mut(visual.0) {
                     squash.pop(-0.5);
+                    squash.poke_world(-dir, 1.4);
                 }
                 commands.entity(visual.0).insert(HitFlash {
                     timer: Timer::from_seconds(0.18, TimerMode::Once),
@@ -706,6 +724,7 @@ pub fn resolve_parry(
     mut player_q: Query<(&PlayerAction, &mut Health, &mut Posture, &Transform), With<Player>>,
     hitbox_q: Query<(Entity, &HitboxKind)>,
     bullet_q: Query<(&Bullet, &Transform), With<EnemyBullet>>,
+    enemy_pos_q: Query<&Transform, (With<Enemy>, Without<Player>)>,
     mut fx: ResMut<GridFx>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<ColorMaterial>>,
@@ -845,28 +864,19 @@ pub fn resolve_parry(
                     0.3,
                 );
 
-                // Deflect the bullet cleanly: facing - incoming.
+                // Send it home: straight at the nearest enemy (the reward
+                // for a perfect parry), otherwise back the way it came.
                 let incoming = bullet.direction.normalize_or_zero();
-                let mut deflected = (facing - incoming).normalize_or_zero();
-                if deflected.length_squared() < 1e-6 {
-                    deflected = -incoming;
-                }
-                if deflected.length_squared() < 1e-6 {
-                    deflected = Vec2::Y;
-                }
+                let nearest = enemy_pos_q
+                    .iter()
+                    .map(|t| t.translation.truncate())
+                    .min_by(|a, b| a.distance_squared(pos).total_cmp(&b.distance_squared(pos)));
+                let deflected = nearest
+                    .map(|e| (e - pos).normalize_or(-incoming))
+                    .unwrap_or(-incoming)
+                    .normalize_or((facing - incoming).normalize_or(Vec2::Y));
 
-                commands.spawn((
-                    DespawnOnExit(GameState::Playing),
-                    Mesh2d(meshes.add(Circle::new(9.0))),
-                    MeshMaterial2d(materials.add(palette.deflect_color())),
-                    LifeTime(Timer::from_seconds(2.0, TimerMode::Once)),
-                    Transform::from_xyz(pos.x, pos.y, 0.0),
-                    Bullet {
-                        direction: deflected,
-                        speed: 900.0,
-                        ..default()
-                    },
-                ));
+                crate::enemy::fire(&mut commands, &mut meshes, &mut materials, pos - deflected * 40.0, deflected, true);
             } else {
                 // Block: stop the bullet, smaller reaction.
                 sfx.play(Sfx::Block);
