@@ -14,8 +14,8 @@ const PAGES: &[&str] = &[
     "The grid never stops [shifting](wave, aqua).|0.4|\nThe [Wardens](red, shake(0.25)) came to freeze it.",
     "One small blob [shifted](wave, aqua) with it.|0.3|\nAnd [fought back](yellow).",
     "[W A S D](bounce, yellow) to move.|0.3|\n[TAB](bounce, yellow) to lock on.",
-    "Double tap a direction to [SHIFT](bounce, aqua).|0.3|\nWhile shifting, nothing can touch you.",
-    "[E](bounce, yellow) to strike.|0.3|\nTap [Q](bounce, yellow) as a bullet hits\nto send it [back](wave, aqua).",
+    "Tap [Q](bounce, aqua) right before a hit to [DEFLECT](wave, aqua).|0.3|\nDeflects break their [posture](yellow).|0.3|\nBroken? [E](bounce, red) ends them.",
+    "Purple [!!](red, shake(0.4)) can't be deflected.|0.3|\nDouble tap a direction to [SHIFT](bounce, aqua) through it.",
 ];
 
 const TYPE_SPEED: f32 = 48.0;

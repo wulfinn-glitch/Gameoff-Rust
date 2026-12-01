@@ -153,3 +153,27 @@ write("wave", mix(
     synth("square", 392, duty=0.25, sustain=0.06, decay=0.02, volume=0.18),
     offset(synth("square", 523, duty=0.25, sustain=0.06, decay=0.02, volume=0.18), 0.08),
     offset(synth("square", 659, duty=0.25, sustain=0.1, decay=0.2, volume=0.18), 0.16)))
+
+# --- Deflect / posture (Sekiro-style) -----------------------------------------
+# Deflect clang: inharmonic metallic partials with a sharp attack + noise tick.
+write("clang", mix(
+    synth("square", 1320, duty=0.25, sustain=0.01, decay=0.22, punch=1.0, volume=0.22),
+    synth("sine", 2093, sustain=0.005, decay=0.35, volume=0.25),
+    synth("sine", 2960, sustain=0.005, decay=0.25, volume=0.18),
+    synth("tri", 3720, sustain=0.003, decay=0.18, volume=0.12),
+    synth("noise", 5000, sustain=0.005, decay=0.03, volume=0.35, seed=31)))
+# Posture break: low gong swell.
+write("posture_break", mix(
+    synth("sine", 110, sustain=0.1, decay=0.9, punch=0.6, vib_depth=0.01, vib_speed=5, volume=0.45),
+    synth("square", 220, duty=0.5, sustain=0.05, decay=0.5, lowpass=0.2, volume=0.2),
+    synth("sine", 331, sustain=0.05, decay=0.7, volume=0.2),
+    synth("noise", 800, sustain=0.02, decay=0.2, lowpass=0.5, volume=0.3, seed=32)))
+# Deathblow: heavy slash + crunch + low boom.
+write("deathblow", mix(
+    synth("noise", 3000, slide=-10.0, sustain=0.04, decay=0.18, lowpass=0.6, volume=0.45, seed=33),
+    offset(synth("square", 160, slide=-3.0, duty=0.5, sustain=0.08, decay=0.45, punch=1.0, volume=0.4), 0.05),
+    offset(synth("noise", 300, slide=-2.0, sustain=0.05, decay=0.5, lowpass=0.4, volume=0.5, seed=34), 0.05)))
+# Perilous warning: harsh descending double stab.
+write("perilous", mix(
+    synth("saw", 880, slide=-3.0, sustain=0.06, decay=0.05, volume=0.25),
+    offset(synth("saw", 660, slide=-3.0, sustain=0.08, decay=0.1, volume=0.25), 0.1)))

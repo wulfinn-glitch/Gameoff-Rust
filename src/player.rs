@@ -87,28 +87,35 @@ impl Default for Combo {
     }
 }
 
-/// Post-action lockouts so attack/parry can't be spammed.
-#[derive(Component, Default)]
+/// Attack lockout plus deflect-mash tracking.
+#[derive(Component)]
 pub struct Cooldowns {
     attack: f32,
-    parry: f32,
+    /// Seconds since the last deflect press (for the mash penalty).
+    since_deflect: f32,
+}
+
+impl Default for Cooldowns {
+    fn default() -> Self {
+        Self { attack: 0.0, since_deflect: 10.0 }
+    }
 }
 
 const ATTACK_COOLDOWN: f32 = 0.06;
-const PARRY_COOLDOWN: f32 = 0.25;
+/// Deflect window for a clean, deliberate press.
+pub const DEFLECT_WINDOW: f32 = 0.2;
+/// Mashing Q (pressing again within MASH_TIME) shrinks the window, like Sekiro.
+const MASH_WINDOW: f32 = 0.07;
+const MASH_TIME: f32 = 0.35;
 
 impl Cooldowns {
     fn tick(&mut self, dt: f32) {
         self.attack = (self.attack - dt).max(0.0);
-        self.parry = (self.parry - dt).max(0.0);
+        self.since_deflect += dt;
     }
 
     fn attack_ready(&self) -> bool {
         self.attack <= 0.0
-    }
-
-    fn parry_ready(&self) -> bool {
-        self.parry <= 0.0
     }
 }
 
@@ -163,10 +170,10 @@ pub fn duration(action: PlayerAction) -> f32 {
     match action {
         PlayerAction::Neutral => 0.5,
         PlayerAction::NeutralPostureRecover => 0.5,
-        PlayerAction::ParryActive => 0.15,
+        PlayerAction::ParryActive => DEFLECT_WINDOW,
         PlayerAction::Block => 0.0,
-        PlayerAction::ParryRecover => 0.12,
-        PlayerAction::BlockRecover => 0.15,
+        PlayerAction::ParryRecover => 0.06,
+        PlayerAction::BlockRecover => 0.08,
         PlayerAction::AttackWindup => 0.06,
         PlayerAction::AttackActive => 0.08,
         PlayerAction::AttackRecover => 0.16,
@@ -202,14 +209,8 @@ pub fn tick_action(
                     PlayerAction::ParryRecover
                 }
             }
-            PlayerAction::ParryRecover => {
-                cooldowns.parry = PARRY_COOLDOWN;
-                PlayerAction::Neutral
-            }
-            PlayerAction::BlockRecover => {
-                cooldowns.parry = PARRY_COOLDOWN;
-                PlayerAction::Neutral
-            }
+            PlayerAction::ParryRecover => PlayerAction::Neutral,
+            PlayerAction::BlockRecover => PlayerAction::Neutral,
 
             PlayerAction::AttackWindup => PlayerAction::AttackActive,
             PlayerAction::AttackActive => {
@@ -261,9 +262,9 @@ pub fn sector_collider(
 
 pub fn start_action(
     keys: Res<ButtonInput<KeyCode>>,
-    mut query: Query<(&mut PlayerAction, &mut ActionTimer, &mut Combo, &Cooldowns)>)
+    mut query: Query<(&mut PlayerAction, &mut ActionTimer, &mut Combo, &mut Cooldowns)>)
 {
-    for(mut action, mut timer, mut combo, cooldowns) in &mut query{
+    for(mut action, mut timer, mut combo, mut cooldowns) in &mut query{
 
         if *action == PlayerAction::Block {
             if !keys.pressed(KeyCode::KeyQ) {
@@ -271,6 +272,11 @@ pub fn start_action(
                 timer.0 = Timer::from_seconds(duration(PlayerAction::BlockRecover), TimerMode::Once);
             }
             continue;
+        }
+
+        // Guard cancels an attack windup (Sekiro-style: defence comes first).
+        if *action == PlayerAction::AttackWindup && keys.just_pressed(KeyCode::KeyQ) {
+            *action = PlayerAction::NeutralPostureRecover;
         }
 
         // Buffer an attack press made during the windup/active frames.
@@ -293,11 +299,13 @@ pub fn start_action(
         // cannot act if not part of these states
         if !can_act {continue;}
 
-        if keys.just_pressed(KeyCode::KeyQ) && cooldowns.parry_ready() {
+        if keys.just_pressed(KeyCode::KeyQ) {
             combo.step = 0;
             combo.queued = false;
+            let window = if cooldowns.since_deflect < MASH_TIME { MASH_WINDOW } else { DEFLECT_WINDOW };
+            cooldowns.since_deflect = 0.0;
             *action = PlayerAction::ParryActive;
-            timer.0 = Timer::from_seconds(duration(PlayerAction::ParryActive), TimerMode::Once);
+            timer.0 = Timer::from_seconds(window, TimerMode::Once);
         }
         else if keys.just_pressed(KeyCode::KeyE){
             // Chain into the next hit during recovery, otherwise start fresh.
@@ -480,7 +488,7 @@ pub fn resolve_attack_hits(
     rapier: ReadRapierContext,
     player_q: Query<(&PlayerAction, &Transform, &Combo), With<Player>>,
     hitbox_q: Query<(Entity, &HitboxKind)>,
-    mut enemy_q: Query<(&Transform, &mut Health, &mut Knockback, &Visual, &mut crate::enemy::Brain), With<Enemy>>,
+    mut enemy_q: Query<(&Transform, &mut Health, &mut Knockback, &Visual, &mut crate::enemy::Brain, &mut crate::enemy::EnemyPosture), With<Enemy>>,
     mut squash_q: Query<&mut Squash>,
     mut already_hit: Local<HashSet<Entity>>,
     mut fx: ResMut<GridFx>,
@@ -511,7 +519,7 @@ pub fn resolve_attack_hits(
 
             let other = if a == sensor { b } else { a };
 
-            let Ok((enemy_transform, mut health, mut knock, visual, mut brain)) = enemy_q.get_mut(other) else { continue; };
+            let Ok((enemy_transform, mut health, mut knock, visual, mut brain, mut eposture)) = enemy_q.get_mut(other) else { continue; };
 
             // One hit per swing per enemy
             if !already_hit.insert(other){
@@ -523,10 +531,25 @@ pub fn resolve_attack_hits(
                 1 => 12,
                 _ => 16,
             };
-            // Stunned (parried) enemies take bonus damage: the payoff for a parry.
-            let damage = if brain.stunned() { damage * 3 / 2 } else { damage };
+            // DEATHBLOW: posture broken -> one strike ends it.
+            if brain.stunned() {
+                health.current = health.min;
+                let pos = enemy_transform.translation.truncate();
+                sfx.play(Sfx::Deathblow);
+                feel.punch(1.0, 0.28);
+                feel.zoom_punch(0.1);
+                feel.kick((pos - player_pos).normalize_or_zero(), 600.0);
+                let mut s = SlashShape::crescent(2);
+                s.color = Color::srgb(1.0, 0.2, 0.25);
+                s.radius = 40.0;
+                s.thickness = 30.0;
+                spawn_slash(&mut commands, &mut meshes, &assets, pos, (pos - player_pos).normalize_or_zero(), s, 0.35);
+                continue;
+            }
             health.current -= damage;
             let finisher = combo.step + 1 >= combo.max;
+            // Strikes chip posture too; deflects are the real posture damage.
+            eposture.add(if finisher { 10.0 } else { 5.0 });
             if finisher {
                 // The heavy hit cancels whatever it was winding up.
                 brain.interrupt();
@@ -591,49 +614,6 @@ pub fn resolve_attack_hits(
                 timer: Timer::from_seconds(if finisher { 0.14 } else { 0.09 }, TimerMode::Once),
                 base: ENEMY_COLOR,
             });
-        }
-    }
-}
-
-pub fn receive_bullet_hits(
-    mut commands: Commands,
-    rapier: ReadRapierContext,
-    bullet_q: Query<(Entity, &Bullet, &Transform), With<EnemyBullet>>,
-    mut player_q: Query<(&mut Health, &Player, &Visual), With<Player>>,
-    mut squash_q: Query<&mut Squash>,
-    mut fx: ResMut<GridFx>,
-    mut feel: ResMut<CombatFeel>,
-    mut sfx: ResMut<SfxQueue>,
-) {
-    let Ok(context) = rapier.single() else { return; };
-
-    for (bullet_entity, bullet, bullet_transform) in bullet_q.iter() {
-        for (a, b, intersecting) in context.intersection_pairs_with(bullet_entity){
-            if !intersecting { continue; }
-
-            let other = if a == bullet_entity { b } else { a };
-
-            if let Ok((mut health, player, visual)) = player_q.get_mut(other){
-                // Dodging through bullets is the point of the dodge.
-                if player.invuln > 0.0 { break; }
-                health.current -= bullet.damage;
-                sfx.play(Sfx::Hurt);
-                commands.entity(bullet_entity).despawn();
-                let pos = bullet_transform.translation.truncate();
-                let dir = bullet.direction.normalize_or_zero();
-                fx.flash(pos, dir, 0.8, 380.0, 0.5);
-                feel.punch(0.55, 0.07);
-                feel.kick(dir, 420.0);
-                if let Ok(mut squash) = squash_q.get_mut(visual.0) {
-                    squash.pop(-0.5);
-                    squash.poke_world(-dir, 1.4);
-                }
-                commands.entity(visual.0).insert(HitFlash {
-                    timer: Timer::from_seconds(0.18, TimerMode::Once),
-                    base: PLAYER_COLOR,
-                });
-                break;
-            }
         }
     }
 }
@@ -714,186 +694,6 @@ pub fn spawn_action_effects(
                 if let Some(sq) = squash.as_mut() { sq.pop(-0.2); }
             }
             _ => {}
-        }
-    }
-}
-
-pub fn resolve_parry(
-    mut commands: Commands,
-    rapier: ReadRapierContext,
-    mut player_q: Query<(&PlayerAction, &mut Health, &mut Posture, &Transform), With<Player>>,
-    hitbox_q: Query<(Entity, &HitboxKind)>,
-    bullet_q: Query<(&Bullet, &Transform), With<EnemyBullet>>,
-    enemy_pos_q: Query<&Transform, (With<Enemy>, Without<Player>)>,
-    mut fx: ResMut<GridFx>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
-    assets: Res<SlashAssets>,
-    palette: Res<FxPalette>,
-    mut feel: ResMut<CombatFeel>,
-    mut seed: Local<u64>,
-    mut sfx: ResMut<SfxQueue>,
-) {
-    let Ok((action, mut health, mut posture, player_transform)) = player_q.single_mut() else {
-        return;
-    };
-
-    let parrying = *action == PlayerAction::ParryActive;
-    let blocking = *action == PlayerAction::Block;
-
-    if !parrying && !blocking {return;}
-
-    let Ok(context) = rapier.single() else {
-        return;
-    };
-
-    for (sensor, kind) in &hitbox_q {
-        if *kind != HitboxKind::Parry {
-            continue;
-        }
-
-        for (a, b, intersecting) in context.intersection_pairs_with(sensor) {
-            if !intersecting {
-                continue;
-            }
-
-            let other = if a == sensor { b } else { a };
-            let Ok((bullet, bullet_transform)) = bullet_q.get(other) else {
-                continue;
-            };
-
-            if parrying {
-                // Perfect parry
-                posture.current = (posture.current + posture.parry_gain).min(posture.max);
-            }
-            else{
-                // Block Spend guard
-                let after = posture.current - posture.block_cost;
-                if after <= posture.min {
-                    posture.current = posture.min;
-                    health.current -= bullet.damage;
-                }
-                else{
-                    posture.current = after;
-                }
-            }
-
-            let player_pos = player_transform.translation.truncate();
-            let facing = player_transform.local_y().xy().normalize_or_zero();
-            let pos = bullet_transform.translation.truncate();
-            let dir = (pos - player_pos).normalize_or_zero(); // toward the incoming bullet
-            let (amp, speed) = if parrying { (1.2, 500.0) } else { (0.6, 350.0) };
-            fx.flash(pos, dir, amp, speed, 0.5);
-
-            let mut parry_pop = SlashShape::parry_pop();
-            parry_pop.color = palette.parry_color();
-            let mut spark = SlashShape::hit_spark();
-            spark.color = palette.spark_color();
-            let mut arc = SlashShape::parry_arc();
-            arc.color = palette.parry_color();
-
-            if parrying {
-                sfx.play(Sfx::Parry);
-                sfx.play_with(Sfx::Deflect, 1.0, 0.7);
-                *seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-
-                // Confident burst at the point of contact.
-                spawn_slash_cluster(
-                    &mut commands,
-                    &mut meshes,
-                    &assets,
-                    pos,
-                    dir,
-                    parry_pop,
-                    0.24,
-                    3,
-                    *seed,
-                );
-                // spawn_slash_cluster(
-                //     &mut commands,
-                //     &mut meshes,
-                //     &assets,
-                //     pos,
-                //     dir,
-                //     spark,
-                //     0.18,
-                //     2,
-                //     *seed ^ 0x00A5_5A5A,
-                // );
-                // // Shield arcs flaring out from the player.
-                // spawn_slash_cluster(
-                //     &mut commands,
-                //     &mut meshes,
-                //     &assets,
-                //     player_pos,
-                //     facing,
-                //     arc,
-                //     0.20,
-                //     2,
-                //     *seed ^ 0x1234_5678,
-                // );
-
-                spawn_sparks(
-                    &mut commands,
-                    &mut meshes,
-                    &mut materials,
-                    pos,
-                    dir,
-                    0.9,
-                    12,
-                    800.0,
-                    palette.parry_color(),
-                    *seed ^ 0x5A5A,
-                );
-                // Freeze the world for a beat so the parry reads.
-                feel.punch(0.6, 0.14);
-                feel.zoom_punch(0.06);
-                feel.kick(-dir, 300.0);
-
-                // Clean circular pressure wave rolling off the player, under
-                // the contact burst and the camera shake.
-                let mut wave = SlashShape::shockwave();
-                wave.color = palette.parry_color();
-                spawn_shockwave(
-                    &mut commands,
-                    &mut meshes,
-                    &assets,
-                    player_pos,
-                    wave,
-                    0.45,
-                    0.3,
-                );
-
-                // Send it home: straight at the nearest enemy (the reward
-                // for a perfect parry), otherwise back the way it came.
-                let incoming = bullet.direction.normalize_or_zero();
-                let nearest = enemy_pos_q
-                    .iter()
-                    .map(|t| t.translation.truncate())
-                    .min_by(|a, b| a.distance_squared(pos).total_cmp(&b.distance_squared(pos)));
-                let deflected = nearest
-                    .map(|e| (e - pos).normalize_or(-incoming))
-                    .unwrap_or(-incoming)
-                    .normalize_or((facing - incoming).normalize_or(Vec2::Y));
-
-                crate::enemy::fire(&mut commands, &mut meshes, &mut materials, pos - deflected * 40.0, deflected, true);
-            } else {
-                // Block: stop the bullet, smaller reaction.
-                sfx.play(Sfx::Block);
-                spawn_slash(
-                    &mut commands,
-                    &mut meshes,
-                    &assets,
-                    pos,
-                    dir,
-                    parry_pop,
-                    0.16,
-                );
-                feel.punch(0.3, 0.04);
-                feel.kick(-dir, 200.0);
-            }
-
-            commands.entity(other).despawn();
         }
     }
 }
@@ -1324,5 +1124,142 @@ pub fn player_death(
             },
             TextLayout::new_with_justify(Justify::Center),
         ));
+    }
+}
+
+
+/// Consecutive deflects rise in pitch: the Sekiro clang-clang-clang rhythm.
+#[derive(Resource, Default)]
+pub struct DeflectStreak {
+    last: f32,
+    count: u32,
+}
+
+impl DeflectStreak {
+    /// Register a deflect at real time `now`; returns the clang pitch.
+    pub fn hit(&mut self, now: f32) -> f32 {
+        self.count = if now - self.last < 1.6 { self.count + 1 } else { 0 };
+        self.last = now;
+        1.0 + self.count.min(6) as f32 * 0.06
+    }
+}
+
+/// Shared deflect feedback: crisp, short, readable (not a long freeze).
+pub fn deflect_fx(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<ColorMaterial>,
+    assets: &SlashAssets,
+    palette: &FxPalette,
+    feel: &mut CombatFeel,
+    fx: &mut GridFx,
+    sfx: &mut SfxQueue,
+    pitch: f32,
+    contact: Vec2,
+    toward_threat: Vec2,
+    heavy: bool,
+) {
+    sfx.play_pitched(Sfx::Clang, pitch);
+    feel.punch(if heavy { 0.35 } else { 0.22 }, if heavy { 0.07 } else { 0.045 });
+    feel.kick(-toward_threat, if heavy { 260.0 } else { 160.0 });
+    fx.flash(contact, toward_threat, if heavy { 1.4 } else { 1.0 }, 520.0, 0.9);
+    let mut pop = SlashShape::parry_pop();
+    pop.color = palette.parry_color();
+    spawn_slash(commands, meshes, assets, contact, toward_threat, pop, 0.18);
+    let mut sp = SlashShape::hit_spark();
+    sp.color = Color::WHITE;
+    sp.grow = 50.0;
+    spawn_slash(commands, meshes, assets, contact, toward_threat, sp, 0.12);
+    spawn_sparks(
+        commands, meshes, materials, contact, toward_threat, 1.0,
+        if heavy { 18 } else { 12 }, if heavy { 1000.0 } else { 800.0 },
+        Color::srgb(1.0, 0.95, 0.7), (contact.x * 31.0 + contact.y * 17.0) as u64,
+    );
+}
+
+/// Enemy bullets vs the player: deflect during the window (generous catch
+/// radius), block while guarding, pass through while shifting, else hurt.
+pub fn resolve_bullets(
+    mut commands: Commands,
+    real: Res<Time<Real>>,
+    bullet_q: Query<(Entity, &Bullet, &Transform), With<EnemyBullet>>,
+    mut player_q: Query<(&PlayerAction, &mut Health, &mut Posture, &Transform, &Player, &Visual)>,
+    enemy_pos_q: Query<&Transform, (With<Enemy>, Without<Player>)>,
+    mut squash_q: Query<&mut Squash>,
+    mut fx: ResMut<GridFx>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    assets: Res<SlashAssets>,
+    palette: Res<FxPalette>,
+    mut feel: ResMut<CombatFeel>,
+    mut sfx: ResMut<SfxQueue>,
+    mut streak: ResMut<DeflectStreak>,
+) {
+    let Ok((action, mut health, mut posture, ptf, player, visual)) = player_q.single_mut() else { return };
+    let ppos = ptf.translation.truncate();
+
+    for (be, bullet, btf) in &bullet_q {
+        let bpos = btf.translation.truncate();
+        let d = bpos.distance(ppos);
+        let incoming = bullet.direction.normalize_or_zero();
+        let toward_threat = (bpos - ppos).normalize_or(-incoming);
+
+        if *action == PlayerAction::ParryActive && d <= 64.0 {
+            // DEFLECT: send it home at the nearest Warden.
+            let pitch = streak.hit(real.elapsed_secs());
+            posture.current = (posture.current + posture.parry_gain).min(posture.max);
+            let contact = ppos + toward_threat * 26.0;
+            deflect_fx(&mut commands, &mut meshes, &mut materials, &assets, &palette, &mut feel, &mut fx, &mut sfx, pitch, contact, toward_threat, false);
+            let nearest = enemy_pos_q
+                .iter()
+                .map(|t| t.translation.truncate())
+                .min_by(|a, b| a.distance_squared(bpos).total_cmp(&b.distance_squared(bpos)));
+            let out = nearest.map(|e| (e - contact).normalize_or(-incoming)).unwrap_or(-incoming);
+            crate::enemy::fire(&mut commands, &mut meshes, &mut materials, contact - out * 40.0, out, true);
+            if let Ok(mut sq) = squash_q.get_mut(visual.0) {
+                sq.pop(-0.15);
+                sq.poke_world(toward_threat, 0.8);
+            }
+            commands.entity(be).despawn();
+            continue;
+        }
+
+        if d > player.hitbox_radius + 9.0 {
+            continue;
+        }
+        if player.invuln > 0.0 {
+            continue; // shifted through it
+        }
+
+        commands.entity(be).despawn();
+        if *action == PlayerAction::Block {
+            sfx.play(Sfx::Block);
+            posture.current -= posture.block_cost;
+            if posture.current <= posture.min {
+                posture.current = posture.min;
+                health.current -= bullet.damage;
+                sfx.play(Sfx::Hurt);
+            }
+            feel.punch(0.25, 0.03);
+            feel.kick(incoming, 160.0);
+            let mut pop = SlashShape::parry_pop();
+            pop.color = palette.parry_color().with_alpha(0.6);
+            spawn_slash(&mut commands, &mut meshes, &assets, bpos, toward_threat, pop, 0.14);
+            continue;
+        }
+
+        health.current -= bullet.damage;
+        sfx.play(Sfx::Hurt);
+        fx.flash(bpos, incoming, 0.8, 380.0, 0.5);
+        feel.punch(0.5, 0.06);
+        feel.kick(incoming, 380.0);
+        if let Ok(mut sq) = squash_q.get_mut(visual.0) {
+            sq.pop(-0.5);
+            sq.poke_world(-incoming, 1.4);
+        }
+        commands.entity(visual.0).insert(HitFlash {
+            timer: Timer::from_seconds(0.18, TimerMode::Once),
+            base: PLAYER_COLOR,
+        });
     }
 }

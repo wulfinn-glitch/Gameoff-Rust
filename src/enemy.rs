@@ -60,16 +60,22 @@ pub const PLAYER_BOUND: f32 = 378.0;
 const SHOT_CHARGE: f32 = 0.65;
 /// Fraction of the charge after which the aim stops tracking you.
 const AIM_LOCK: f32 = 0.7;
-const MELEE_WINDUP: f32 = 0.6;
-const MELEE_TRACK: f32 = 0.55;
+/// First swing of a string gives you time to read it; follow-ups are fast.
+const MELEE_WINDUP: f32 = 0.55;
+const MELEE_FOLLOWUP: f32 = 0.32;
+/// Perilous (unblockable) swings get a longer, louder tell.
+const PERILOUS_WINDUP: f32 = 0.75;
+const MELEE_TRACK: f32 = 0.5;
 const MELEE_STRIKE: f32 = 0.14;
 const MELEE_RECOVER: f32 = 0.45;
 const MELEE_RANGE: f32 = 125.0;
 const MELEE_HALF_ANGLE: f32 = 0.9;
 const MELEE_TRIGGER_DIST: f32 = 175.0;
 const MELEE_LUNGE: f32 = 620.0;
-const MELEE_DAMAGE: i32 = 20;
-const STUN_TIME: f32 = 1.3;
+const MELEE_DAMAGE: i32 = 14;
+/// How long a posture-broken enemy stays open for a deathblow.
+const STUN_TIME: f32 = 2.2;
+const PERILOUS_COLOR: Color = Color::srgb(0.85, 0.1, 1.0);
 
 /// Brief white flash applied when an attack lands.
 #[derive(Component)]
@@ -88,7 +94,7 @@ pub enum Mode {
     Idle,
     Charging { t: f32 },
     Bursting { left: u8, gap: f32 },
-    MeleeWindup { t: f32 },
+    MeleeWindup { t: f32, len: f32 },
     MeleeStrike { t: f32, hit_done: bool },
     MeleeRecover { t: f32 },
     Stunned { t: f32 },
@@ -103,11 +109,16 @@ pub struct Brain {
     pub volleys: u32,
     /// Direction of the current shot / swing.
     pub aim: Vec2,
+    /// Swings left in the current melee string.
+    pub combo_left: u8,
+    /// The current swing can't be deflected or blocked: shift!
+    pub perilous: bool,
+    rng: u32,
 }
 
 impl Default for Brain {
     fn default() -> Self {
-        Self { mode: Mode::Idle, shot_cd: 1.4, melee_cd: 1.0, volleys: 0, aim: -Vec2::Y }
+        Self { mode: Mode::Idle, shot_cd: 1.4, melee_cd: 1.0, volleys: 0, aim: -Vec2::Y, combo_left: 0, perilous: false, rng: 0x1234_5678 }
     }
 }
 
@@ -125,6 +136,109 @@ impl Brain {
 
     pub fn stunned(&self) -> bool {
         matches!(self.mode, Mode::Stunned { .. })
+    }
+
+    fn roll(&mut self) -> f32 {
+        self.rng ^= self.rng << 13;
+        self.rng ^= self.rng >> 17;
+        self.rng ^= self.rng << 5;
+        (self.rng % 1000) as f32 / 1000.0
+    }
+}
+
+/// Sekiro-style posture: deflects fill it fast, strikes a little. Full = broken.
+#[derive(Component)]
+pub struct EnemyPosture {
+    pub value: f32,
+    pub max: f32,
+    /// Seconds since posture damage was last taken (regen waits for this).
+    idle: f32,
+}
+
+impl Default for EnemyPosture {
+    fn default() -> Self {
+        Self { value: 0.0, max: 100.0, idle: 0.0 }
+    }
+}
+
+impl EnemyPosture {
+    pub fn add(&mut self, amount: f32) {
+        self.value = (self.value + amount).min(self.max);
+        self.idle = 0.0;
+    }
+}
+
+#[derive(Component)]
+pub struct PostureBar {
+    target: Entity,
+}
+
+/// Regenerate posture when not pressured, and break it when full.
+pub fn regen_enemy_posture(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut q: Query<(&Transform, &mut EnemyPosture, &mut Brain, &mut Knockback)>,
+    mut sfx: ResMut<SfxQueue>,
+    mut feel: ResMut<CombatFeel>,
+    mut fx: ResMut<GridFx>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    assets: Res<SlashAssets>,
+) {
+    let dt = time.delta_secs();
+    for (tf, mut p, mut brain, mut knock) in &mut q {
+        if brain.stunned() {
+            p.value = p.max;
+            continue;
+        }
+        if p.value >= p.max {
+            // POSTURE BREAK
+            brain.stun();
+            brain.combo_left = 0;
+            knock.0 = Vec2::ZERO;
+            let pos = tf.translation.truncate();
+            sfx.play(Sfx::PostureBreak);
+            feel.punch(0.7, 0.18);
+            feel.zoom_punch(0.06);
+            fx.flash(pos, Vec2::Y, 2.0, 600.0, 3.2);
+            let mut wave = SlashShape::shockwave();
+            wave.color = Color::srgb(1.0, 0.75, 0.2);
+            spawn_shockwave(&mut commands, &mut meshes, &assets, pos, wave, 0.55, 0.3);
+            continue;
+        }
+        p.idle += dt;
+        if p.idle > 1.6 {
+            p.value = (p.value - 9.0 * dt).max(0.0);
+        }
+    }
+}
+
+pub fn update_posture_bars(
+    mut commands: Commands,
+    enemy_q: Query<(&Transform, &EnemyPosture, &Brain), With<Enemy>>,
+    mut bar_q: Query<(Entity, &PostureBar, &mut Transform, &mut Visibility, &Children), Without<Enemy>>,
+    mut fill_q: Query<(&mut Transform, &MeshMaterial2d<ColorMaterial>), (Without<Enemy>, Without<PostureBar>)>,
+    mut materials: ResMut<Assets<ColorMaterial>>,
+    time: Res<Time>,
+) {
+    for (e, bar, mut tf, mut vis, children) in &mut bar_q {
+        let Ok((etf, p, brain)) = enemy_q.get(bar.target) else {
+            commands.entity(e).despawn();
+            continue;
+        };
+        let k = (p.value / p.max).clamp(0.0, 1.0);
+        *vis = if k > 0.01 { Visibility::Inherited } else { Visibility::Hidden };
+        tf.translation = etf.translation + Vec3::new(0.0, 50.0, 4.0);
+        for child in children.iter() {
+            if let Ok((mut ftf, mat)) = fill_q.get_mut(child) {
+                // Fills from the centre outwards, like Sekiro.
+                let cur = ftf.scale.x;
+                ftf.scale.x = cur + (k - cur) * 0.3;
+                if let Some(m) = materials.get_mut(&mat.0) {
+                    let hot = Color::srgb(1.0, 0.85, 0.3).mix(&Color::srgb(1.0, 0.25, 0.15), k);
+                    m.color = if brain.stunned() && (time.elapsed_secs() * 12.0).sin() > 0.0 { Color::WHITE } else { hot };
+                }
+            }
+        }
     }
 }
 
@@ -300,8 +414,11 @@ pub fn enemy_brain(
                     Mode::Idle
                 } else if dist < MELEE_TRIGGER_DIST && brain.melee_cd <= 0.0 {
                     brain.aim = dir_to_player;
+                    // A string of 2-3 swings; the last may be perilous.
+                    brain.combo_left = 1 + (brain.roll() * 2.0) as u8;
+                    brain.perilous = false;
                     sfx.play_pitched(Sfx::Charge, 0.6);
-                    Mode::MeleeWindup { t: 0.0 }
+                    Mode::MeleeWindup { t: 0.0, len: MELEE_WINDUP }
                 } else if dist <= enemy.player_detect_dist && brain.shot_cd <= 0.0 {
                     brain.aim = dir_to_player;
                     sfx.play(Sfx::Charge);
@@ -354,17 +471,19 @@ pub fn enemy_brain(
                     Mode::Bursting { left, gap }
                 }
             }
-            Mode::MeleeWindup { t } => {
+            Mode::MeleeWindup { t, len } => {
                 let t = t + dt;
-                let k = t / MELEE_WINDUP;
+                let k = t / len;
                 if k < MELEE_TRACK {
                     brain.aim = dir_to_player;
                 }
-                tint = ENEMY_COLOR.mix(&MELEE_TELL_COLOR, k);
+                let tell = if brain.perilous { PERILOUS_COLOR } else { MELEE_TELL_COLOR };
+                tint = ENEMY_COLOR.mix(&tell, k);
                 swell = 0.22 * k;
-                if t >= MELEE_WINDUP {
-                    let mut shape = SlashShape::crescent(2);
-                    shape.color = MELEE_TELL_COLOR;
+                if t >= len {
+                    let mut shape = SlashShape::crescent((brain.combo_left % 2) as u8);
+                    shape.color = tell;
+                    shape.thickness = if brain.perilous { 24.0 } else { 17.0 };
                     shape.radius = 70.0;
                     spawn_slash_attached(&mut commands, &mut meshes, &assets, entity, shape, 0.24);
                     sfx.play_pitched(Sfx::SwingHeavy, 0.8);
@@ -373,12 +492,26 @@ pub fn enemy_brain(
                     }
                     Mode::MeleeStrike { t: MELEE_STRIKE, hit_done: false }
                 } else {
-                    Mode::MeleeWindup { t }
+                    Mode::MeleeWindup { t, len }
                 }
             }
             Mode::MeleeStrike { t, hit_done } => {
                 let t = t - dt;
-                if t <= 0.0 { Mode::MeleeRecover { t: MELEE_RECOVER } } else { Mode::MeleeStrike { t, hit_done } }
+                if t > 0.0 {
+                    Mode::MeleeStrike { t, hit_done }
+                } else if brain.combo_left > 0 {
+                    // Next swing in the string.
+                    brain.combo_left -= 1;
+                    brain.perilous = brain.combo_left == 0 && brain.roll() < 0.35;
+                    if brain.perilous {
+                        sfx.play(Sfx::Perilous);
+                        Mode::MeleeWindup { t: 0.0, len: PERILOUS_WINDUP }
+                    } else {
+                        Mode::MeleeWindup { t: 0.0, len: MELEE_FOLLOWUP }
+                    }
+                } else {
+                    Mode::MeleeRecover { t: MELEE_RECOVER }
+                }
             }
             Mode::MeleeRecover { t } => {
                 let t = t - dt;
@@ -396,6 +529,7 @@ pub fn enemy_brain(
                 if t <= 0.0 {
                     brain.shot_cd = brain.shot_cd.max(0.8);
                     brain.melee_cd = brain.melee_cd.max(1.2);
+                    brain.perilous = false;
                     Mode::Idle
                 } else {
                     Mode::Stunned { t }
@@ -426,11 +560,13 @@ pub fn enemy_brain(
     }
 }
 
-/// Apply a melee strike to the player: parry stuns the enemy, block costs
-/// posture, shifting dodges it, otherwise it hurts.
+/// Apply a melee strike to the player. Deflect (tap Q in time) builds the
+/// enemy's posture; guard (hold Q) costs yours; perilous swings must be
+/// shifted through.
 pub fn resolve_enemy_melee(
     mut commands: Commands,
-    mut enemy_q: Query<(&Transform, &mut Brain, &mut Knockback), (With<Enemy>, Without<Player>)>,
+    real: Res<Time<Real>>,
+    mut enemy_q: Query<(&Transform, &mut Brain, &mut Knockback, &mut EnemyPosture), (With<Enemy>, Without<Player>)>,
     mut player_q: Query<(&Transform, &mut Player, &PlayerAction, &mut Health, &mut Posture, &Visual)>,
     mut squash_q: Query<&mut Squash>,
     mut sfx: ResMut<SfxQueue>,
@@ -440,11 +576,12 @@ pub fn resolve_enemy_melee(
     mut materials: ResMut<Assets<ColorMaterial>>,
     assets: Res<SlashAssets>,
     palette: Res<FxPalette>,
+    mut streak: ResMut<crate::player::DeflectStreak>,
 ) {
     let Ok((ptf, mut player, action, mut health, mut posture, pvis)) = player_q.single_mut() else { return };
     let ppos = ptf.translation.truncate();
 
-    for (etf, mut brain, mut knock) in &mut enemy_q {
+    for (etf, mut brain, mut knock, mut eposture) in &mut enemy_q {
         let Mode::MeleeStrike { t, hit_done: false } = brain.mode else { continue };
         let epos = etf.translation.truncate();
         let to_p = ppos - epos;
@@ -455,43 +592,46 @@ pub fn resolve_enemy_melee(
         }
         brain.mode = Mode::MeleeStrike { t, hit_done: true };
         let dir = brain.aim;
-        let contact = epos + dir * (to_p.length() * 0.7);
+        let contact = ppos - dir * (player.hitbox_radius + 6.0);
 
         if player.invuln > 0.0 {
-            // Shifted through it: tiny "whiff" feedback only.
-            continue;
+            continue; // shifted through it
         }
 
+        let perilous = brain.perilous;
         match action {
-            PlayerAction::ParryActive => {
-                brain.stun();
-                knock.0 += -dir * 520.0;
-                sfx.play(Sfx::Parry);
-                sfx.play_pitched(Sfx::HitHeavy, 1.3);
-                feel.punch(0.65, 0.16);
-                feel.zoom_punch(0.07);
-                feel.kick(-dir, 320.0);
-                posture.current = (posture.current + posture.parry_gain * 3).min(posture.max);
-                fx.flash(contact, -dir, 1.6, 600.0, 1.0);
-                let mut wave = SlashShape::shockwave();
-                wave.color = palette.parry_color();
-                spawn_shockwave(&mut commands, &mut meshes, &assets, contact, wave, 0.45, 0.3);
-                spawn_sparks(&mut commands, &mut meshes, &mut materials, contact, -dir, 1.2, 18, 900.0, palette.parry_color(), 77);
+            PlayerAction::ParryActive if !perilous => {
+                // DEFLECT
+                let last = brain.combo_left == 0;
+                let pitch = streak.hit(real.elapsed_secs());
+                eposture.add(if last { 34.0 } else { 24.0 });
+                posture.current = (posture.current + posture.parry_gain).min(posture.max);
+                knock.0 += -dir * 260.0;
+                player.lunge += dir * 140.0;
+                crate::player::deflect_fx(
+                    &mut commands, &mut meshes, &mut materials, &assets, &palette,
+                    &mut feel, &mut fx, &mut sfx, pitch, contact, -dir, last,
+                );
+                if let Ok(mut sq) = squash_q.get_mut(pvis.0) {
+                    sq.poke_world(-dir, 1.0);
+                }
             }
-            PlayerAction::Block => {
+            PlayerAction::Block if !perilous => {
+                eposture.add(6.0);
                 posture.current -= posture.block_cost * 3;
                 if posture.current <= posture.min {
                     posture.current = posture.min;
                     health.current -= MELEE_DAMAGE / 2;
+                    sfx.play(Sfx::Hurt);
                 }
                 player.lunge += dir * 420.0;
                 sfx.play_pitched(Sfx::Block, 0.8);
-                feel.punch(0.4, 0.06);
+                feel.punch(0.4, 0.05);
                 feel.kick(dir, 260.0);
                 spawn_sparks(&mut commands, &mut meshes, &mut materials, contact, -dir, 0.9, 8, 600.0, palette.parry_color(), 78);
             }
             _ => {
-                health.current -= MELEE_DAMAGE;
+                health.current -= if perilous { MELEE_DAMAGE * 3 / 2 } else { MELEE_DAMAGE };
                 player.lunge += dir * 700.0;
                 sfx.play(Sfx::Hurt);
                 sfx.play_pitched(Sfx::HitHeavy, 0.7);
@@ -517,7 +657,7 @@ pub fn update_telegraphs(
     time: Res<Time>,
     enemy_q: Query<(&Transform, &Brain, &Telegraphs, &Enemy)>,
     mut shapes: Query<(&mut Transform, &mut Visibility, Option<&MeshMaterial2d<ColorMaterial>>), (Without<Enemy>, Without<Player>)>,
-    mut text_colors: Query<&mut TextColor>,
+    mut texts: Query<(&mut TextColor, &mut Text2d)>,
     mut materials: ResMut<Assets<ColorMaterial>>,
     player_q: Query<&Transform, (With<Player>, Without<Enemy>)>,
 ) {
@@ -571,43 +711,69 @@ pub fn update_telegraphs(
             );
         } else {
             set(tel.aim, false, Transform::default(), 0.0, None);
-            set(tel.ring, false, Transform::default(), 0.0, None);
+            if !brain.stunned() {
+                set(tel.ring, false, Transform::default(), 0.0, None);
+            }
         }
 
         // Danger zone that fills up before a melee swing.
         let zone = match brain.mode {
-            Mode::MeleeWindup { t } => Some((t / MELEE_WINDUP).clamp(0.0, 1.0)),
+            Mode::MeleeWindup { t, len } => Some((t / len).clamp(0.0, 1.0)),
             Mode::MeleeStrike { .. } => Some(1.0),
             _ => None,
         };
+        let tell = if brain.perilous { PERILOUS_COLOR } else { MELEE_TELL_COLOR };
+        let mut bang: Option<(&str, f32, Color)> = None;
         if let Some(k) = zone {
             let rot = Quat::from_rotation_arc_2d(Vec2::Y, brain.aim);
             let base = Transform::from_translation(pos.extend(-1.0)).with_rotation(rot);
-            let pulse = 0.5 + 0.5 * (now * 22.0).sin();
-            set(tel.zone, true, base, 0.10 + 0.12 * pulse, Some(MELEE_TELL_COLOR));
+            let pulse = 0.5 + 0.5 * (now * if brain.perilous { 40.0 } else { 22.0 }).sin();
+            set(tel.zone, true, base, 0.10 + 0.12 * pulse, Some(tell));
             set(
                 tel.zone_fill,
                 true,
                 base.with_translation(pos.extend(-0.9)).with_scale(Vec3::splat(k.max(0.02))),
                 0.25 + 0.35 * k,
-                Some(MELEE_TELL_COLOR),
+                Some(tell),
             );
-            // "!" pops above the enemy.
-            let pop = 1.0 + 0.6 * (1.0 - (k * 5.0).min(1.0));
-            set(
-                tel.bang,
-                k < 1.0,
-                Transform::from_translation((pos + Vec2::Y * (r + 30.0)).extend(8.0)).with_scale(Vec3::splat(pop)),
-                1.0,
-                None,
-            );
+            // Perilous swings shout "!!" (can't deflect: SHIFT away).
+            if brain.perilous && k < 1.0 {
+                bang = Some(("!!", 1.3 + 0.5 * (1.0 - (k * 4.0).min(1.0)), tell));
+            }
         } else {
             set(tel.zone, false, Transform::default(), 0.0, None);
             set(tel.zone_fill, false, Transform::default(), 0.0, None);
-            set(tel.bang, false, Transform::default(), 0.0, None);
         }
-        if let Ok(mut c) = text_colors.get_mut(tel.bang) {
-            c.0 = MELEE_TELL_COLOR;
+
+        // Posture broken: pulsing red ring + "E" prompt for the deathblow.
+        if brain.stunned() {
+            let beat = 0.5 + 0.5 * (now * 9.0).sin();
+            set(
+                tel.ring,
+                true,
+                Transform::from_translation(pos.extend(3.0)).with_scale(Vec3::splat(r * (1.35 + 0.15 * beat))),
+                0.5 + 0.4 * beat,
+                Some(Color::srgb(1.0, 0.15, 0.2)),
+            );
+            bang = Some(("E", 1.0 + 0.15 * beat, Color::srgb(1.0, 0.25, 0.25)));
+        }
+
+        if let Some((label, scale, color)) = bang {
+            set(
+                tel.bang,
+                true,
+                Transform::from_translation((pos + Vec2::Y * (r + 34.0)).extend(8.0)).with_scale(Vec3::splat(scale)),
+                1.0,
+                None,
+            );
+            if let Ok((mut c, mut text)) = texts.get_mut(tel.bang) {
+                c.0 = color;
+                if text.0 != label {
+                    text.0 = label.to_string();
+                }
+            }
+        } else {
+            set(tel.bang, false, Transform::default(), 0.0, None);
         }
 
         // The pupil looks at the player (local space of the rotating body).
@@ -716,7 +882,7 @@ pub struct PlayerBullet;
 pub fn player_bullet_hits(
     mut commands: Commands,
     bullets: Query<(Entity, &Transform, &Bullet), With<PlayerBullet>>,
-    mut enemies: Query<(&Transform, &Enemy, &mut Health, &mut Knockback, &mut Brain, &Visual), Without<PlayerBullet>>,
+    mut enemies: Query<(&Transform, &Enemy, &mut Health, &mut Knockback, &mut Brain, &Visual, &mut EnemyPosture), Without<PlayerBullet>>,
     mut squash_q: Query<&mut Squash>,
     mut sfx: ResMut<SfxQueue>,
     mut feel: ResMut<CombatFeel>,
@@ -727,12 +893,14 @@ pub fn player_bullet_hits(
 ) {
     for (be, btf, bullet) in &bullets {
         let bpos = btf.translation.truncate();
-        for (etf, enemy, mut health, mut knock, mut brain, vis) in &mut enemies {
+        for (etf, enemy, mut health, mut knock, mut brain, vis, mut posture) in &mut enemies {
             let epos = etf.translation.truncate();
             if bpos.distance(epos) > enemy.hitbox_radius + 10.0 {
                 continue;
             }
-            health.current -= 25;
+            // Your own deflected shot: mostly posture damage.
+            health.current -= 8;
+            posture.add(30.0);
             knock.0 += bullet.direction * 520.0;
             brain.interrupt();
             sfx.play(Sfx::HitHeavy);
@@ -931,12 +1099,28 @@ pub fn spawn_enemy(
         CollisionGroups::new(GROUP_ENEMY, Group::ALL),
         Knockback::default(),
     )).insert((
-        Brain::default(),
+        EnemyPosture::default(),
+        Brain { rng: (transform.translation.x.abs() as u32).wrapping_mul(2654435761) | 1, ..default() },
         Visual(visual),
         Telegraphs { aim, ring, zone, zone_fill, bang, eye: pupil },
         base_enemy,
     )).id();
     commands.entity(visual).insert(ChildOf(enemy));
+
+    // Posture bar above (fills from the centre, Sekiro-style).
+    commands.spawn((
+        DespawnOnExit(GameState::Playing),
+        PostureBar { target: enemy },
+        Mesh2d(meshes.add(Rectangle::new(64.0, 5.0))),
+        MeshMaterial2d(materials.add(blend(Color::srgba(0.0, 0.0, 0.0, 0.45)))),
+        Transform::from_translation(transform.translation),
+        Visibility::Hidden,
+        children![(
+            Mesh2d(meshes.add(Rectangle::new(64.0, 5.0))),
+            MeshMaterial2d(materials.add(Color::srgb(1.0, 0.85, 0.3))),
+            Transform::from_xyz(0.0, 0.0, 0.1).with_scale(Vec3::new(0.0, 1.0, 1.0)),
+        )],
+    ));
 
     // Small floating health bar (only shown once damaged).
     commands.spawn((

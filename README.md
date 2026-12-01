@@ -1,6 +1,6 @@
 # Shiftling
 
-A small top-down **parry-and-slash duel** built in **Rust** with **Bevy 0.18** for
+A small top-down, **Sekiro-inspired deflect-and-posture duel** built in **Rust** with **Bevy 0.18** for
 **GitHub Game Off** (theme: **SHIFT**).
 
 The grid never stops shifting, and the Wardens have come to freeze it. You are a
@@ -19,15 +19,12 @@ at them**.
 | --- | --- |
 | `W A S D` | Move |
 | `TAB` | Lock on to the nearest Warden |
+| `Q` (tap) | **Deflect**: tap right before a hit lands |
+| `Q` (hold) | Guard: blocks, but drains your guard meter |
+| `E` | Strike (3-hit combo). On a posture-broken Warden: **deathblow** |
 | **Double tap a direction** (or `SHIFT`) | **Shift**: a quick invulnerable dash |
-| `E` | Attack (keep tapping for a 3-hit combo) |
-| `Q` | Parry: tap right as a bullet hits to send it back |
 
-**Shifting** is the core of the game and the jam theme (**SHIFT**). While locked on,
-double-tapping `A`/`D` shifts *around* the Warden and stays on your circle, and
-double-tapping `W`/`S` shifts in or out. `SPACE` works the same as `SHIFT`.
-
-**Advanced:** hold `Q` to block (drains posture). `ESC` returns to the menu.
+`ESC` returns to the menu.
 
 Debug keys: `F1` debug view (hitboxes, ranges, FPS), `F2` effects palette editor,
 `F` (debug only) force every enemy to fire.
@@ -36,21 +33,22 @@ Debug keys: `F1` debug view (hitboxes, ranges, FPS), `F2` effects palette editor
 
 ## How it plays
 
-- **Health** (green) and **Posture** (yellow) bars sit at the bottom of the screen.
-- Wardens keep their distance and **telegraph every shot** with an aim laser and a
-  closing ring. The laser **locks** just before firing, so shift off the line.
-  Every third volley is a quick 3-shot fan.
-- Get too close and a Warden winds up a **melee slash**: a red danger zone fills in
-  and a `!` pops up. Shift out of it, or **parry it to stun them** (stunned Wardens
-  take bonus damage).
-- **Parried bullets fly back at the nearest Warden** and hit hard.
-- **Perfect parry** freezes time for a beat, fires a shockwave, and sends the bullet
-  back at high speed.
-- The **third hit** of a combo is a heavy finisher with extra knockback, hitstop and
-  zoom.
-- Kill a Warden and a new wave arrives. Waves grow (up to 3 at once) as you rack up kills.
+Inspired by **Sekiro**: the fight is about **deflecting**, not trading hits.
 
----
+- **Deflect** (tap `Q` just before impact). You get a clean clang, a spark burst
+  and a tiny freeze, and chained deflects rise in pitch. Mashing `Q` shrinks the
+  window, so time it.
+- Wardens have a **posture bar** (above them) that fills from the centre.
+  Deflecting their swings fills it fast, deflected bullets that fly back at them
+  fill it too, and your strikes add a little. It recovers if you stop pressuring.
+- When posture **breaks** they reel, with a red ring and an `E` prompt. Strike for an
+  instant **deathblow**.
+- Wardens fire **aimed shots** (an aim laser that locks just before the shot) and
+  swing **melee strings of 2–3 hits** (a red danger zone fills before each).
+- **Perilous attacks** (purple, `!!`) can't be deflected or blocked. **Shift**
+  through them (the theme: **SHIFT**).
+- Holding `Q` guards, but drains your guard meter (yellow bar). Empty guard means
+  you take damage.
 
 ## Building
 

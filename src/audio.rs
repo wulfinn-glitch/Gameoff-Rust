@@ -28,6 +28,10 @@ pub enum Sfx {
     Select,
     Type,
     Wave,
+    Clang,
+    PostureBreak,
+    Deathblow,
+    Perilous,
 }
 
 macro_rules! embed {
@@ -58,7 +62,7 @@ impl SfxQueue {
 }
 
 pub fn setup_audio(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
-    let list: [(Sfx, &'static [u8]); 20] = [
+    let list: [(Sfx, &'static [u8]); 24] = [
         (Sfx::Swing, embed!("swing")),
         (Sfx::SwingHeavy, embed!("swing_heavy")),
         (Sfx::Hit, embed!("hit")),
@@ -79,6 +83,10 @@ pub fn setup_audio(mut commands: Commands, mut sources: ResMut<Assets<AudioSourc
         (Sfx::Select, embed!("select")),
         (Sfx::Type, embed!("type")),
         (Sfx::Wave, embed!("wave")),
+        (Sfx::Clang, embed!("clang")),
+        (Sfx::PostureBreak, embed!("posture_break")),
+        (Sfx::Deathblow, embed!("deathblow")),
+        (Sfx::Perilous, embed!("perilous")),
     ];
     let map = list
         .into_iter()

@@ -91,6 +91,7 @@ fn main() {
         .init_resource::<FxPalette>()
         .init_resource::<Waves>()
         .init_resource::<audio::SfxQueue>()
+        .init_resource::<player::DeflectStreak>()
 
         .init_state::<GameState>()
 
@@ -143,8 +144,7 @@ fn main() {
             spawn_action_effects,
             color_hitboxes,
             resolve_attack_hits,
-            resolve_parry,
-            receive_bullet_hits,
+            player::resolve_bullets,
             flash_attack_swing,
             enemy_death,
             player_death,
@@ -160,6 +160,8 @@ fn main() {
             update_telegraphs.after(enemy_brain),
             resolve_enemy_melee.after(enemy_brain),
             player_bullet_hits,
+            regen_enemy_posture,
+            update_posture_bars,
             animate_wave_banner,
             update_kill_counter,
             draw_arena,
@@ -243,7 +245,7 @@ fn setup_game(mut commands: Commands,
     // Small controls reminder.
     commands.spawn((
         DespawnOnExit(GameState::Playing),
-        Text::new("WASD move  |  TAB lock  |  double tap / SHIFT: shift  |  E attack  |  Q parry"),
+        Text::new("WASD move  |  TAB lock  |  Q deflect (hold: guard)  |  E strike  |  double tap / SHIFT: shift"),
         TextFont::from_font_size(11.0),
         TextColor(Color::srgba(1.0, 1.0, 1.0, 0.35)),
         Node {
